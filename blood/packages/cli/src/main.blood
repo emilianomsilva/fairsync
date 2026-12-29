@@ -1,0 +1,1490 @@
+namespace fairsync.cli
+
+@derive(Copy, Eq, Show)
+pub enum CliCommandKind {
+    Sync
+    Copy
+    Update
+    Bisync
+    Ls
+    AuthGdrive
+    Help
+    Version
+}
+
+@derive(Show)
+pub struct CliError {
+    pub message: str
+}
+
+pub struct TransferArgs {
+    pub src: str
+    pub dst: str
+    pub dry_run: bool
+    pub checksum: bool
+    pub size_only: bool
+    pub delete: bool
+    pub exclude: Vec<str>
+    pub include: Vec<str>
+    pub ignore_hidden: bool
+    pub workers: str
+    pub db: str
+    pub pair_id: str
+    pub verbose: bool
+    pub quiet: bool
+    pub json: bool
+    pub max_large_file_workers: u64
+    pub small_file_threshold_kib: u64
+    pub max_delete: Option<u64>
+    pub fsync: bool
+    pub verify: bool
+    pub trash: bool
+    pub perms: bool
+    pub track_renames: bool
+    pub delta: bool
+    pub cleanup_temp: bool
+    pub include_workspace: bool
+    pub mtime_tolerance_secs: i64
+    pub versioning_folder: str
+    pub versioning_style: fairsync.core.VersioningStyle
+    pub conflict_resolve: fairsync.core.ConflictResolve
+    pub hash_algo: fairsync.core.HashAlgo
+    pub bwlimit_bps: Option<u64>
+}
+
+pub struct LsArgs {
+    pub target: str
+    pub exclude: Vec<str>
+    pub include: Vec<str>
+    pub ignore_hidden: bool
+    pub json: bool
+}
+
+pub struct AuthArgs {
+    pub client_id: str
+    pub client_secret: str
+    pub account: str
+    pub have_client_id: bool
+    pub have_client_secret: bool
+}
+
+pub struct ParsedCli {
+    pub kind: CliCommandKind
+    pub transfer: TransferArgs
+    pub ls: LsArgs
+    pub auth: AuthArgs
+}
+
+priv fn default_transfer() -> TransferArgs {
+    TransferArgs {
+        src: "",
+        dst: "",
+        dry_run: false,
+        checksum: false,
+        size_only: false,
+        delete: false,
+        exclude: [],
+        include: [],
+        ignore_hidden: false,
+        workers: "auto",
+        db: "",
+        pair_id: "cli-default",
+        verbose: false,
+        quiet: false,
+        json: false,
+        max_large_file_workers: 0,
+        small_file_threshold_kib: 0,
+        max_delete: .None,
+        fsync: false,
+        verify: false,
+        trash: false,
+        perms: false,
+        track_renames: false,
+        delta: false,
+        cleanup_temp: true,
+        include_workspace: false,
+        mtime_tolerance_secs: 2,
+        versioning_folder: "",
+        versioning_style: fairsync.core.VersioningStyle.TimestampFolder,
+        conflict_resolve: fairsync.core.ConflictResolve.None,
+        hash_algo: fairsync.core.HashAlgo.Sha256,
+        bwlimit_bps: .None,
+    }
+}
+
+priv fn default_ls() -> LsArgs {
+    LsArgs {
+        target: "",
+        exclude: [],
+        include: [],
+        ignore_hidden: false,
+        json: false,
+    }
+}
+
+priv fn default_auth() -> AuthArgs {
+    AuthArgs {
+        client_id: "",
+        client_secret: "",
+        account: "default",
+        have_client_id: false,
+        have_client_secret: false,
+    }
+}
+
+priv fn parse_fail(move msg: str) -> CliError {
+    CliError { message: msg }
+}
+
+priv fn parse_worker_flag(spec: str) -> fairsync.core.ResourcePolicy fails { CliError } {
+    let s = spec.trim().lower()
+    if s == "auto" {
+        return fairsync.core.ResourcePolicy.AutoMax
+    }
+    if s.starts_with("balanced:") {
+        let pct_s = s[9..].clone()
+        let pct = try { std.num.parse_f64(pct_s)? } catch {
+            _ => fail parse_fail("Invalid balanced CPU percentage: $spec")
+        }
+        let clamped = std.f64.clamp(pct, 10.0, 99.0)
+        return fairsync.core.ResourcePolicy.Balanced { max_cpu_pct: clamped.to_f32() }
+    }
+    let n = try { std.num.parse_u64(s.clone())? } catch {
+        _ => fail parse_fail("Invalid --workers value '$spec'. Expected 'auto', 'balanced:<pct>', or a positive integer.")
+    }
+    if n == 0 {
+        fail parse_fail("Worker count must be >= 1")
+    }
+    fairsync.core.ResourcePolicy.Fixed { workers: n }
+}
+
+priv fn parse_positive_flag(flag: str, value: str) -> u64 fails { CliError } {
+    let n = try { std.num.parse_u64(value.clone())? } catch {
+        _ => fail parse_fail("Invalid $flag value '$value': expected a positive integer")
+    }
+    if n < 1 {
+        fail parse_fail("$flag must be >= 1")
+    }
+    n
+}
+
+priv fn parse_non_negative_flag(flag: str, value: str) -> u64 fails { CliError } {
+    try { std.num.parse_u64(value.clone())? } catch {
+        _ => fail parse_fail("Invalid $flag value '$value': expected a non-negative integer")
+    }
+}
+
+priv fn parse_versioning_style(value: str) -> fairsync.core.VersioningStyle fails { CliError } {
+    let s = value.trim().lower()
+    if s == "replace" {
+        fairsync.core.VersioningStyle.Replace
+    } else if s == "timestamp-folder" || s == "timestamp_folder" || s == "folder" {
+        fairsync.core.VersioningStyle.TimestampFolder
+    } else if s == "timestamp-file" || s == "timestamp_file" || s == "file" {
+        fairsync.core.VersioningStyle.TimestampFile
+    } else {
+        fail parse_fail("Invalid --versioning-style '$value'. Expected replace, timestamp-folder, or timestamp-file.")
+    }
+}
+
+priv fn parse_conflict_resolve(value: str) -> fairsync.core.ConflictResolve fails { CliError } {
+    let s = value.trim().lower()
+    if s == "none" {
+        fairsync.core.ConflictResolve.None
+    } else if s == "newer" {
+        fairsync.core.ConflictResolve.PreferNewer
+    } else if s == "older" {
+        fairsync.core.ConflictResolve.PreferOlder
+    } else if s == "larger" {
+        fairsync.core.ConflictResolve.PreferLarger
+    } else if s == "smaller" {
+        fairsync.core.ConflictResolve.PreferSmaller
+    } else if s == "left" || s == "path1" {
+        fairsync.core.ConflictResolve.PreferLeft
+    } else if s == "right" || s == "path2" {
+        fairsync.core.ConflictResolve.PreferRight
+    } else {
+        fail parse_fail("Invalid --conflict-resolve '$value'. Expected none, newer, older, larger, smaller, left, or right.")
+    }
+}
+
+priv fn parse_hash_algo(value: str) -> fairsync.core.HashAlgo fails { CliError } {
+    let s = value.trim().lower()
+    if s == "sha256" || s == "sha-256" {
+        fairsync.core.HashAlgo.Sha256
+    } else if s == "blake3" {
+        fairsync.core.HashAlgo.Blake3
+    } else if s == "md5" {
+        fairsync.core.HashAlgo.Md5
+    } else {
+        fail parse_fail("Invalid --hash-algo '$value'. Expected sha256, blake3, or md5.")
+    }
+}
+
+pub fn parse_bwlimit(value: str) -> u64 fails { CliError } {
+    let s = value.trim()
+    if s.is_empty() {
+        fail parse_fail("Empty --bwlimit value")
+    }
+    let lower = s.lower()
+    let mult: u64 = 1
+    let num_part = lower.clone()
+    if lower.ends_with("tib") {
+        mult = 1024u64 * 1024u64 * 1024u64 * 1024u64
+        num_part = lower[0..lower.len() - 3].clone()
+    } else if lower.ends_with("gib") {
+        mult = 1024u64 * 1024u64 * 1024u64
+        num_part = lower[0..lower.len() - 3].clone()
+    } else if lower.ends_with("mib") {
+        mult = 1024u64 * 1024u64
+        num_part = lower[0..lower.len() - 3].clone()
+    } else if lower.ends_with("kib") {
+        mult = 1024u64
+        num_part = lower[0..lower.len() - 3].clone()
+    } else if lower.ends_with("tb") {
+        mult = 1_000_000_000_000u64
+        num_part = lower[0..lower.len() - 2].clone()
+    } else if lower.ends_with("gb") {
+        mult = 1_000_000_000u64
+        num_part = lower[0..lower.len() - 2].clone()
+    } else if lower.ends_with("mb") {
+        mult = 1_000_000u64
+        num_part = lower[0..lower.len() - 2].clone()
+    } else if lower.ends_with("kb") {
+        mult = 1_000u64
+        num_part = lower[0..lower.len() - 2].clone()
+    } else if lower.ends_with("g") {
+        mult = 1024u64 * 1024u64 * 1024u64
+        num_part = lower[0..lower.len() - 1].clone()
+    } else if lower.ends_with("m") {
+        mult = 1024u64 * 1024u64
+        num_part = lower[0..lower.len() - 1].clone()
+    } else if lower.ends_with("k") {
+        mult = 1024u64
+        num_part = lower[0..lower.len() - 1].clone()
+    } else if lower.ends_with("b") {
+        mult = 1u64
+        num_part = lower[0..lower.len() - 1].clone()
+    }
+    let n = try { std.num.parse_u64(num_part.trim().clone())? } catch {
+        _ => fail parse_fail("Invalid --bwlimit value '$value'. Examples: 500, 100K, 10M, 5MiB, 1G.")
+    }
+    n.saturating_mul(mult)
+}
+
+priv fn parse_cli(args: [str]) -> ParsedCli fails { CliError } {
+    let parsed = ParsedCli {
+        kind: CliCommandKind.Help,
+        transfer: default_transfer(),
+        ls: default_ls(),
+        auth: default_auth(),
+    }
+    if args.is_empty() {
+        return parsed
+    }
+    for a in args {
+        if a == "-h" || a == "--help" {
+            return parsed
+        }
+    }
+    let first = args[0].clone()
+    if first == "-h" || first == "--help" || first == "help" {
+        return parsed
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        parsed.kind = CliCommandKind.Version
+        return parsed
+    }
+    if first == "auth" {
+        if args.len() < 2 || args[1] != "gdrive" {
+            fail parse_fail("Expected `auth gdrive`")
+        }
+        parsed.kind = CliCommandKind.AuthGdrive
+        let i = 2
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--client-id" {
+                if i + 1 >= args.len() { fail parse_fail("Missing value for --client-id") }
+                parsed.auth.client_id = args[i + 1].clone()
+                parsed.auth.have_client_id = true
+                i += 2
+            } else if a.starts_with("--client-id=") {
+                parsed.auth.client_id = a[12..].clone()
+                parsed.auth.have_client_id = true
+                i += 1
+            } else if a == "--client-secret" {
+                if i + 1 >= args.len() { fail parse_fail("Missing value for --client-secret") }
+                parsed.auth.client_secret = args[i + 1].clone()
+                parsed.auth.have_client_secret = true
+                i += 2
+            } else if a.starts_with("--client-secret=") {
+                parsed.auth.client_secret = a[16..].clone()
+                parsed.auth.have_client_secret = true
+                i += 1
+            } else if a == "--account" {
+                if i + 1 >= args.len() { fail parse_fail("Missing value for --account") }
+                parsed.auth.account = args[i + 1].clone()
+                i += 2
+            } else if a.starts_with("--account=") {
+                parsed.auth.account = a[10..].clone()
+                i += 1
+            } else {
+                fail parse_fail("Unknown argument for `auth gdrive`: $a")
+            }
+        }
+        return parsed
+    }
+    if first == "ls" {
+        parsed.kind = CliCommandKind.Ls
+        let i = 1
+        let positionals: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--exclude" {
+                if i + 1 >= args.len() { fail parse_fail("Missing value for --exclude") }
+                parsed.ls.exclude.push(args[i + 1].clone())
+                i += 2
+            } else if a.starts_with("--exclude=") {
+                parsed.ls.exclude.push(a[10..].clone())
+                i += 1
+            } else if a == "--include" {
+                if i + 1 >= args.len() { fail parse_fail("Missing value for --include") }
+                parsed.ls.include.push(args[i + 1].clone())
+                i += 2
+            } else if a.starts_with("--include=") {
+                parsed.ls.include.push(a[10..].clone())
+                i += 1
+            } else if a == "--ignore-hidden" {
+                parsed.ls.ignore_hidden = true
+                i += 1
+            } else if a == "--json" {
+                parsed.ls.json = true
+                i += 1
+            } else if a.starts_with("-") && a != "-" {
+                fail parse_fail("Unknown flag for `ls`: $a")
+            } else {
+                if positionals == 0 {
+                    parsed.ls.target = a
+                }
+                positionals += 1
+                i += 1
+            }
+        }
+        if positionals != 1 {
+            fail parse_fail("`ls` requires exactly one target")
+        }
+        return parsed
+    }
+    let kind = if first == "sync" {
+        CliCommandKind.Sync
+    } else if first == "copy" {
+        CliCommandKind.Copy
+    } else if first == "update" {
+        CliCommandKind.Update
+    } else if first == "bisync" {
+        CliCommandKind.Bisync
+    } else {
+        fail parse_fail("Unknown command '$first'. Try 'fairsync --help'.")
+    }
+    parsed.kind = kind
+    let i = 1
+    let positionals: u64 = 0
+    let end_of_opts = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if !end_of_opts && a == "--" {
+            end_of_opts = true
+            i += 1
+            continue
+        }
+        if end_of_opts {
+            if positionals == 0 {
+                parsed.transfer.src = a
+            } else if positionals == 1 {
+                parsed.transfer.dst = a
+            }
+            positionals += 1
+            i += 1
+            continue
+        }
+        if a == "-n" || a == "--dry-run" {
+            parsed.transfer.dry_run = true
+            i += 1
+        } else if a == "-c" || a == "--checksum" {
+            parsed.transfer.checksum = true
+            i += 1
+        } else if a == "--size-only" {
+            parsed.transfer.size_only = true
+            i += 1
+        } else if a == "--delete" {
+            parsed.transfer.delete = true
+            i += 1
+        } else if a == "--ignore-hidden" {
+            parsed.transfer.ignore_hidden = true
+            i += 1
+        } else if a == "-v" || a == "--verbose" {
+            parsed.transfer.verbose = true
+            i += 1
+        } else if a == "-q" || a == "--quiet" {
+            parsed.transfer.quiet = true
+            i += 1
+        } else if a == "--json" {
+            parsed.transfer.json = true
+            i += 1
+        } else if a == "--exclude" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --exclude") }
+            parsed.transfer.exclude.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--exclude=") {
+            parsed.transfer.exclude.push(a[10..].clone())
+            i += 1
+        } else if a == "--include" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --include") }
+            parsed.transfer.include.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--include=") {
+            parsed.transfer.include.push(a[10..].clone())
+            i += 1
+        } else if a == "--workers" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --workers") }
+            parsed.transfer.workers = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--workers=") {
+            parsed.transfer.workers = a[10..].clone()
+            i += 1
+        } else if a == "--db" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --db") }
+            parsed.transfer.db = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--db=") {
+            parsed.transfer.db = a[5..].clone()
+            i += 1
+        } else if a == "--pair-id" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --pair-id") }
+            parsed.transfer.pair_id = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--pair-id=") {
+            parsed.transfer.pair_id = a[10..].clone()
+            i += 1
+        } else if a == "--max-large-file-workers" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --max-large-file-workers") }
+            parsed.transfer.max_large_file_workers = parse_positive_flag("--max-large-file-workers", args[i + 1].clone())?
+            i += 2
+        } else if a.starts_with("--max-large-file-workers=") {
+            parsed.transfer.max_large_file_workers = parse_positive_flag("--max-large-file-workers", a[25..].clone())?
+            i += 1
+        } else if a == "--small-file-threshold-kib" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --small-file-threshold-kib") }
+            parsed.transfer.small_file_threshold_kib = parse_positive_flag("--small-file-threshold-kib", args[i + 1].clone())?
+            i += 2
+        } else if a.starts_with("--small-file-threshold-kib=") {
+            parsed.transfer.small_file_threshold_kib = parse_positive_flag("--small-file-threshold-kib", a[27..].clone())?
+            i += 1
+        } else if a == "--max-delete" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --max-delete") }
+            parsed.transfer.max_delete = .Some(parse_non_negative_flag("--max-delete", args[i + 1].clone())?)
+            i += 2
+        } else if a.starts_with("--max-delete=") {
+            parsed.transfer.max_delete = .Some(parse_non_negative_flag("--max-delete", a[13..].clone())?)
+            i += 1
+        } else if a == "--fsync" {
+            parsed.transfer.fsync = true
+            i += 1
+        } else if a == "--verify" {
+            parsed.transfer.verify = true
+            i += 1
+        } else if a == "--trash" {
+            parsed.transfer.trash = true
+            i += 1
+        } else if a == "-p" || a == "--perms" {
+            parsed.transfer.perms = true
+            i += 1
+        } else if a == "--track-renames" {
+            parsed.transfer.track_renames = true
+            i += 1
+        } else if a == "--delta" {
+            parsed.transfer.delta = true
+            i += 1
+        } else if a == "--no-cleanup-temp" {
+            parsed.transfer.cleanup_temp = false
+            i += 1
+        } else if a == "--include-google-workspace" {
+            parsed.transfer.include_workspace = true
+            i += 1
+        } else if a == "--mtime-tolerance" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --mtime-tolerance") }
+            parsed.transfer.mtime_tolerance_secs = parse_non_negative_flag("--mtime-tolerance", args[i + 1].clone())?.to_i64()
+            i += 2
+        } else if a.starts_with("--mtime-tolerance=") {
+            parsed.transfer.mtime_tolerance_secs = parse_non_negative_flag("--mtime-tolerance", a[18..].clone())?.to_i64()
+            i += 1
+        } else if a == "--versioning-folder" || a == "--backup-dir" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for $a") }
+            parsed.transfer.versioning_folder = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--versioning-folder=") {
+            parsed.transfer.versioning_folder = a[20..].clone()
+            i += 1
+        } else if a.starts_with("--backup-dir=") {
+            parsed.transfer.versioning_folder = a[13..].clone()
+            i += 1
+        } else if a == "--versioning-style" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --versioning-style") }
+            parsed.transfer.versioning_style = parse_versioning_style(args[i + 1].clone())?
+            i += 2
+        } else if a.starts_with("--versioning-style=") {
+            parsed.transfer.versioning_style = parse_versioning_style(a[19..].clone())?
+            i += 1
+        } else if a == "--conflict-resolve" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --conflict-resolve") }
+            parsed.transfer.conflict_resolve = parse_conflict_resolve(args[i + 1].clone())?
+            i += 2
+        } else if a.starts_with("--conflict-resolve=") {
+            parsed.transfer.conflict_resolve = parse_conflict_resolve(a[19..].clone())?
+            i += 1
+        } else if a == "--hash-algo" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --hash-algo") }
+            parsed.transfer.hash_algo = parse_hash_algo(args[i + 1].clone())?
+            i += 2
+        } else if a.starts_with("--hash-algo=") {
+            parsed.transfer.hash_algo = parse_hash_algo(a[12..].clone())?
+            i += 1
+        } else if a == "--bwlimit" {
+            if i + 1 >= args.len() { fail parse_fail("Missing value for --bwlimit") }
+            let bps = parse_bwlimit(args[i + 1].clone())?
+            parsed.transfer.bwlimit_bps = if bps == 0 { .None } else { .Some(bps) }
+            i += 2
+        } else if a.starts_with("--bwlimit=") {
+            let bps = parse_bwlimit(a[10..].clone())?
+            parsed.transfer.bwlimit_bps = if bps == 0 { .None } else { .Some(bps) }
+            i += 1
+        } else if a.starts_with("-") && a != "-" {
+            fail parse_fail("Unknown flag for `$first`: $a")
+        } else {
+            if positionals == 0 {
+                parsed.transfer.src = a
+            } else if positionals == 1 {
+                parsed.transfer.dst = a
+            }
+            positionals += 1
+            i += 1
+        }
+    }
+    if positionals != 2 {
+        fail parse_fail("`$first` requires source and destination paths")
+    }
+    if parsed.kind == CliCommandKind.Update && parsed.transfer.delete {
+        fail parse_fail("--delete is not valid with `update`; use `sync` or `copy --delete`")
+    }
+    parsed
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, std.os.Libc, fairsync.core.CopyRangeSys } {
+        try {
+            run_cli()?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                2
+            }
+            fairsync.core.FairSyncError.Io { message } | fairsync.core.FairSyncError.Database { message } | fairsync.core.FairSyncError.Network { message } | fairsync.core.FairSyncError.Auth { message } | fairsync.core.FairSyncError.InvalidConfig { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                1
+            }
+            fairsync.core.FairSyncError.RateLimited { message, .. } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                1
+            }
+            fairsync.core.FairSyncError.RemoteApi { status, message } => {
+                std.sys.Stdio.eprintln("Error ($status): $message")
+                1
+            }
+            fairsync.core.FairSyncError.Cancelled => {
+                std.sys.Stdio.eprintln("Cancelled")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Error: I/O failure")
+                1
+            }
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, http.Client, std.sys.Net, std.sys.Random, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let parsed = parse_cli(std.os.args())?
+    match parsed.kind {
+        CliCommandKind.Help => {
+            print_help()?
+            0
+        }
+        CliCommandKind.Version => {
+            std.sys.Stdio.write_out("fairsync 0.1.0\n")?
+            0
+        }
+        CliCommandKind.Ls => {
+            run_ls(parsed.ls)?
+            0
+        }
+        CliCommandKind.AuthGdrive => {
+            run_auth_gdrive(parsed.auth)?
+            0
+        }
+        _ => {
+            let mode = match parsed.kind {
+                CliCommandKind.Sync => fairsync.core.SyncMode.Mirror
+                CliCommandKind.Copy => if parsed.transfer.delete { fairsync.core.SyncMode.Mirror } else { fairsync.core.SyncMode.Copy }
+                CliCommandKind.Update => fairsync.core.SyncMode.Update
+                CliCommandKind.Bisync => fairsync.core.SyncMode.TwoWay
+                _ => fairsync.core.SyncMode.Mirror
+            }
+            let failed = run_transfer_with_signals(mode, parsed.transfer)?
+            if failed > 0 { 1 } else { 0 }
+        }
+    }
+}
+
+priv fn print_help() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = ""
+    h.push("FairSync 0.1.0 — High-speed multi-threaded file sync & backup (Blood)\n\n")
+    h.push("Usage:\n  fairsync sync <src> <dst> [OPTIONS]\n")
+    h.push("  fairsync copy <src> <dst> [OPTIONS]\n  fairsync update <src> <dst> [OPTIONS]\n")
+    h.push("  fairsync bisync <src> <dst> [OPTIONS]\n  fairsync ls <target> [OPTIONS]\n")
+    h.push("  fairsync auth gdrive [OPTIONS]\n\n")
+    h.push("Options:\n  -n, --dry-run          Trial run with no changes\n")
+    h.push("  -c, --checksum         Compare by SHA-256 content hash\n  --size-only            Compare by size only\n")
+    h.push("  --delete               Delete extraneous destination files\n  --exclude <glob>       Exclude glob (repeatable)\n")
+    h.push("  --include <glob>       Include glob (repeatable)\n  --ignore-hidden        Skip hidden files/directories\n")
+    h.push("  --workers <policy>     auto, balanced:<pct>, or <n>\n")
+    h.push("  --max-large-file-workers <n>     Concurrent large-file streams (slow drives: 1)\n")
+    h.push("  --small-file-threshold-kib <n>   Large-file threshold in KiB\n")
+    h.push("  --max-delete <n>       Abort if planned deletions exceed n (0 forbids deletes)\n")
+    h.push("  --fsync                Fsync temp files and parent dirs before/after rename\n")
+    h.push("  --verify               Verify content hash on destination after transfer\n")
+    h.push("  --trash                Move deleted Google Drive files to Trash instead of deleting\n")
+    h.push("  -p, --perms            Preserve POSIX permission bits on local copies\n")
+    h.push("  --track-renames        Detect renamed/moved files (same size + hash) in sync mode\n")
+    h.push("  --delta                Block-level delta update for large modified local files\n")
+    h.push("  --bwlimit <rate>       Limit bandwidth (e.g. 500, 100K, 10M, 5MiB, 1G)\n")
+    h.push("  --hash-algo <algo>     sha256, blake3, or md5\n")
+    h.push("  --conflict-resolve <m> none, newer, older, larger, smaller, left, or right\n")
+    h.push("  --backup-dir <dir>     Archive overwritten/deleted files into <dir>\n")
+    h.push("  --versioning-style <s> replace, timestamp-folder, or timestamp-file\n")
+    h.push("  --mtime-tolerance <s>  Modification-time tolerance in seconds (default 2)\n")
+    h.push("  --no-cleanup-temp      Skip stale .fairsync_tmp cleanup\n")
+    h.push("  --include-google-workspace  Include Google Workspace docs on Drive scan\n")
+    h.push("  --db <path>            SQLite state/hash cache path\n")
+    h.push("  --pair-id <id>         Two-way sync pair identifier\n  -v, --verbose          Verbose output\n")
+    h.push("  -q, --quiet            Suppress progress output\n  --json                 Emit final summary as JSON\n")
+    std.sys.Stdio.write_out(h)?
+}
+
+priv fn config_home(env_name: str, fallback_sub: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(env_name)
+    let base = match v {
+        .Some(x) => if x.is_empty() { home_dir(fallback_sub) } else { x.clone() },
+        .None => home_dir(fallback_sub),
+    }
+    std.path.join_in(std.path.host_flavor(), base, "fairsync")
+}
+
+priv fn home_dir(env_name: str) -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var(env_name)
+    match h {
+        .Some(x) => if x.is_empty() { "/tmp" } else { x.clone() },
+        .None => "/tmp",
+    }
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var("XDG_DATA_HOME")
+    let base = match v {
+        .Some(x) => if x.is_empty() { std.path.join_in(std.path.host_flavor(), home_dir("HOME"), ".local/share") } else { x.clone() },
+        .None => std.path.join_in(std.path.host_flavor(), home_dir("HOME"), ".local/share"),
+    }
+    let dir = std.path.join_in(std.path.host_flavor(), base, "fairsync")
+    std.path.join_in(std.path.host_flavor(), dir, "state.db")
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let val = bytes.to_f64()
+    let idx: u64 = 0
+    while val >= 1024.0 && idx < 4 {
+        val /= 1024.0
+        idx += 1
+    }
+    let out = ""
+    if idx == 0 {
+        out.push_u64(bytes)
+        out.push(" B")
+    } else {
+        out.push_f64(val, 1)
+        out.push(" ")
+        out.push(units[idx])
+    }
+    out
+}
+
+priv fn build_filter(exclude: [str], include: [str], ignore_hidden: bool) -> fairsync.core.FilterRules fails { CliError } {
+    let all_ex: Vec<str> = ["*.fairsync_tmp", "*.ffs_tmp"]
+    for e in exclude {
+        all_ex.push(e.clone())
+    }
+    let inc: Vec<str> = []
+    for i in include {
+        inc.push(i.clone())
+    }
+    try { fairsync.core.FilterRules.new(all_ex, inc, ignore_hidden)? } catch {
+        e => fail CliError { message: std.text.show(e) }
+    }
+}
+
+priv fn parse_gdrive_target(rest: str) -> (str, str) {
+    let pair = try { std.text.split_once(rest, "@")? } catch {
+        std.NotFound { .. } => {
+            return ("default", if rest.is_empty() { "root" } else { rest.clone() })
+        }
+    }
+    (pair.before.clone(), pair.after.clone())
+}
+
+priv fn build_gdrive_config(
+    account_id: str,
+    root_folder_id: str,
+    ignore_workspace: bool,
+    use_trash: bool,
+) -> fairsync.core.GoogleDriveConfig needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    let env_tok = std.sys.Env.var("FAIRSYNC_GDRIVE_ACCESS_TOKEN")
+    if env_tok is .Some(t) && !t.is_empty() {
+        return fairsync.core.GoogleDriveConfig {
+            account_id: account_id.clone(),
+            root_folder_id: root_folder_id.clone(),
+            access_token: t.clone(),
+            ignore_google_workspace_docs: ignore_workspace,
+            use_trash,
+        }
+    }
+    let stored_opt = fairsync.core.token_store_load(account_id)?
+    let stored = match stored_opt {
+        .Some(v) => v,
+        .None => fail fairsync.core.FairSyncError.Auth { message: "No Google Drive token found for account '$account_id'. Run `fairsync auth gdrive` first." }
+    }
+    let creds_opt = fairsync.core.OAuthAppCredentials.load_for_gdrive()?
+    let active = if stored.is_expired() {
+        if creds_opt is .Some(creds) {
+            fairsync.core.refresh_google_drive_token(account_id, creds, stored)?
+        } else {
+            stored
+        }
+    } else {
+        stored
+    }
+    fairsync.core.GoogleDriveConfig {
+        account_id: account_id.clone(),
+        root_folder_id: root_folder_id.clone(),
+        access_token: active.access_token.clone(),
+        ignore_google_workspace_docs: ignore_workspace,
+        refresh_token: active.refresh_token.clone(),
+        expires_at_unix: active.expires_at_unix,
+        oauth_creds: creds_opt,
+        token_store_path: .Some(fairsync.core.token_store_path(account_id)),
+        use_trash,
+    }
+}
+
+priv fn share_db_opt(db: Option<fairsync.core.StateDb>) -> Option<fairsync.core.StateDb> {
+    match db { .Some(d) => .Some(d.share()), .None => .None }
+}
+
+priv fn resolve_backend(
+    target: str,
+    db: Option<fairsync.core.StateDb>,
+    ignore_workspace: bool,
+    use_trash: bool,
+) -> fairsync.core.Backend needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    if target.starts_with("gdrive:") {
+        let rest = target[7..].clone()
+        let (account_id, root_folder_id) = parse_gdrive_target(rest)
+        let cfg = build_gdrive_config(account_id, root_folder_id, ignore_workspace, use_trash)?
+        let backend = fairsync.core.GoogleDriveBackend.new(cfg, share_db_opt(db))
+        return .GDrive(move backend)
+    }
+    .Local(fairsync.core.LocalBackend.new(target, share_db_opt(db)))
+}
+
+priv fn resolve_ls_backend(target: str) -> fairsync.core.Backend needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    if target.starts_with("gdrive:") {
+        let rest = target[7..].clone()
+        let (account_id, root_folder_id) = parse_gdrive_target(rest)
+        let cfg = build_gdrive_config(account_id, root_folder_id, true, false)?
+        let backend = fairsync.core.GoogleDriveBackend.new(cfg, .None)
+        return .GDrive(move backend)
+    }
+    .Local(fairsync.core.LocalBackend.new(target, Option.None))
+}
+
+priv fn try_write_out(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn progress_loop(
+    metrics: fairsync.core.SyncMetrics,
+    events: fairsync.core.EventBus,
+    stop: Shared<Mutex<bool>>,
+    show_progress: bool,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let next_print = 0u64
+    loop {
+        if Shared.with_mutex(stop, { x => x }) {
+            break
+        }
+        let evs = events.drain(0)
+        for ev in move evs {
+            match move ev {
+                .ItemError { rel_path, error } => {
+                    if show_progress {
+                        let line = "[ERROR] $rel_path: $error"
+                        std.sys.Stdio.eprintln(line)
+                    }
+                }
+                _ => (),
+            }
+        }
+        if show_progress {
+            let now = std.sys.Clock.now()
+            if now >= next_print {
+                next_print = now + 250_000_000
+                let s = metrics.snapshot()
+                let pct = if s.total_bytes_planned > 0 {
+                    std.f64.min(100.0, (s.bytes_transferred.to_f64() / s.total_bytes_planned.to_f64()) * 100.0)
+                } else {
+                    100.0
+                }
+                let line = "\r["
+                if pct < 10.0 { line.push("  ") } else if pct < 100.0 { line.push(" ") }
+                line.push_f64(pct, 1)
+                line.push("%] ")
+                line.push_u64(s.files_completed)
+                line.push("/")
+                line.push_u64(s.total_files_planned)
+                line.push(" files | ")
+                line.push(format_bytes(s.bytes_transferred))
+                line.push(" / ")
+                line.push(format_bytes(s.total_bytes_planned))
+                line.push(" | ")
+                line.push(format_bytes(s.throughput_bps))
+                line.push("/s | workers: ")
+                line.push_u64(s.active_workers)
+                line.push("/")
+                line.push_u64(s.target_workers)
+                line.push(" | CPU: ")
+                line.push_f64(s.cpu_usage_pct.to_f64(), 0)
+                line.push("%   ")
+                let _ = try_write_out(line)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn run_transfer_with_signals(
+    mode: fairsync.core.SyncMode,
+    args: TransferArgs,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let cancel = fairsync.core.CancelFlag.new()
+    defer fairsync.core.CancelFlag.release(move cancel)
+    run_transfer_cancel(mode, args, cancel, true)?
+}
+
+priv fn run_transfer(mode: fairsync.core.SyncMode, args: TransferArgs) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let cancel = fairsync.core.CancelFlag.new()
+    defer fairsync.core.CancelFlag.release(move cancel)
+    run_transfer_cancel_nosig(mode, args, cancel)?
+}
+
+priv fn run_transfer_cancel_nosig(
+    mode: fairsync.core.SyncMode,
+    args: TransferArgs,
+    cancel: fairsync.core.CancelFlag,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let dummy_signals = false
+    let _ = dummy_signals
+    run_transfer_core(mode, args, cancel)?
+}
+
+priv fn run_transfer_cancel(
+    mode: fairsync.core.SyncMode,
+    args: TransferArgs,
+    cancel: fairsync.core.CancelFlag,
+    watch_signals: bool,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    if !watch_signals {
+        return run_transfer_core(mode, args, cancel)?
+    }
+    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        .Ok(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        e => .Err(e)
+    }
+    match move watcher_res {
+        .Err(_) => run_transfer_core(mode, args, cancel)?,
+        .Ok(watcher) => run_transfer_watched(mode, args, cancel, move watcher)?,
+    }
+}
+
+priv fn run_transfer_watched(
+    mode: fairsync.core.SyncMode,
+    args: TransferArgs,
+    cancel: fairsync.core.CancelFlag,
+    move watcher: std.sys.SignalWatcher,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    defer try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+    let needs_db = mode == fairsync.core.SyncMode.TwoWay || args.checksum
+    let db: Option<fairsync.core.StateDb> = if needs_db {
+        let db_path = if args.db.is_empty() { default_db_path() } else { args.db.clone() }
+        .Some(fairsync.core.StateDb.open(db_path)?)
+    } else {
+        .None
+    }
+    defer { if move db is .Some(d) { fairsync.core.StateDb.close(move d) } }
+    let ignore_ws = !args.include_workspace
+    let left = resolve_backend(args.src, db, ignore_ws, args.trash)?
+    defer fairsync.core.backend_release(move left)
+    let right = resolve_backend(args.dst, db, ignore_ws, args.trash)?
+    defer fairsync.core.backend_release(move right)
+    let compare = if args.checksum {
+        fairsync.core.CompareMode.ContentHash
+    } else if args.size_only {
+        fairsync.core.CompareMode.SizeOnly
+    } else {
+        fairsync.core.CompareMode.TimeAndSize
+    }
+    let policy = parse_worker_flag(args.workers)?
+    let filter = build_filter(args.exclude, args.include, args.ignore_hidden)?
+    let del_policy = if !args.versioning_folder.trim().is_empty() {
+        fairsync.core.DeletionPolicy.Versioning
+    } else {
+        fairsync.core.DeletionPolicy.Permanent
+    }
+    let ver_folder: Option<str> = if args.versioning_folder.trim().is_empty() { .None } else { .Some(args.versioning_folder.trim().clone()) }
+    let config = fairsync.core.SyncConfig {
+        pair_id: args.pair_id.clone(),
+        mode,
+        compare,
+        mtime_tolerance_secs: args.mtime_tolerance_secs,
+        dry_run: args.dry_run,
+        cleanup_temp_files: args.cleanup_temp,
+        deletion_policy: del_policy,
+        versioning_style: args.versioning_style,
+        versioning_folder: ver_folder,
+        max_delete: args.max_delete,
+        fsync_on_write: args.fsync,
+        skip_symlinks: true,
+        verify_checksum: args.verify,
+        use_trash: args.trash,
+        conflict_resolve: args.conflict_resolve,
+        hash_algo: args.hash_algo,
+        bwlimit_bps: args.bwlimit_bps,
+        preserve_perms: args.perms,
+        track_renames: args.track_renames,
+        delta_transfer: args.delta,
+    }
+    let sched_default = fairsync.core.SchedulerConfig.default()
+    let max_large = if args.max_large_file_workers > 0 { args.max_large_file_workers } else { sched_default.max_large_file_workers }
+    let small_threshold = if args.small_file_threshold_kib > 0 { args.small_file_threshold_kib.saturating_mul(1024) } else { sched_default.small_file_threshold_bytes }
+    let scheduler = fairsync.core.SchedulerConfig {
+        policy,
+        max_large_file_workers: max_large,
+        small_file_threshold_bytes: small_threshold,
+        ..sched_default
+    }
+    let engine = fairsync.core.SyncEngine.new(move config, move scheduler, move filter, share_db_opt(db))
+    defer fairsync.core.SyncEngine.release(move engine)
+    let events = fairsync.core.EventBus.new()
+    defer fairsync.core.EventBus.release(move events)
+    let metrics = fairsync.core.SyncMetrics.new()
+    defer fairsync.core.SyncMetrics.release(move metrics)
+
+    let show_output = !args.quiet && !args.json
+    if show_output {
+        print("Scanning ${fairsync.core.backend_name(left)} <-> ${fairsync.core.backend_name(right)} (mode: $mode, compare: $compare, workers: ${args.workers})...\n")?
+    }
+    let l2 = fairsync.core.backend_share(left)
+    defer fairsync.core.backend_release(move l2)
+    let r2 = fairsync.core.backend_share(right)
+    defer fairsync.core.backend_release(move r2)
+    let (_, _, plan) = engine.compare(l2, r2, events, cancel)?
+    if show_output {
+        print_plan_summary(plan, args.dry_run)?
+    }
+    let has_work = plan.copy_to_right_count + plan.copy_to_left_count + plan.delete_right_count + plan.delete_left_count + plan.dir_create_count > 0
+    if !has_work && engine.config.mode != fairsync.core.SyncMode.TwoWay {
+        let snap = metrics.snapshot()
+        if args.json {
+            print_json_snapshot(snap)?
+        } else if !args.quiet {
+            print("Done: 0 files transferred (0 B), 0 failed.\n")?
+        }
+        return 0
+    }
+    let temp_dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let done = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move done)
+    let out_res: Shared<Mutex<Option<Result<fairsync.core.TelemetrySnapshot, fairsync.core.FairSyncError>>>> = Shared.new_mutex(Option.None)
+    defer Shared.release_mutex(move out_res)
+    let show_progress = !args.quiet && !args.json && !args.dry_run
+    let stop_prog = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move stop_prog)
+    let l3 = fairsync.core.backend_share(left)
+    defer fairsync.core.backend_release(move l3)
+    let r3 = fairsync.core.backend_share(right)
+    defer fairsync.core.backend_release(move r3)
+
+    scope {
+        let pt = fork {
+            let m = metrics.share()
+            defer fairsync.core.SyncMetrics.release(move m)
+            let e = events.share()
+            defer fairsync.core.EventBus.release(move e)
+            let st = stop_prog.share()
+            defer Shared.release_mutex(move st)
+            if show_progress {
+                progress_loop(m, e, st, true)
+            }
+        }
+        let exec_task = fork {
+            let lb = fairsync.core.backend_share(l3)
+            defer fairsync.core.backend_release(move lb)
+            let rb = fairsync.core.backend_share(r3)
+            defer fairsync.core.backend_release(move rb)
+            let m = metrics.share()
+            defer fairsync.core.SyncMetrics.release(move m)
+            let e = events.share()
+            defer fairsync.core.EventBus.release(move e)
+            let cf = cancel.share()
+            defer fairsync.core.CancelFlag.release(move cf)
+            let d = done.share()
+            defer Shared.release_mutex(move d)
+            let slot = out_res.share()
+            defer Shared.release_mutex(move slot)
+            let r: Result<fairsync.core.TelemetrySnapshot, fairsync.core.FairSyncError> = try {
+                .Ok(engine.execute_in_dir(lb, rb, plan, temp_dir, m, e, cf)?)
+            } catch {
+                err => .Err(err)
+            }
+            Shared.with_mutex(slot, { s => s = .Some(r) })
+            Shared.with_mutex(d, { x => x = true })
+        }
+        loop {
+            if Shared.with_mutex(done, { x => x }) {
+                break
+            }
+            let sig: Option<std.sys.Signal> = try {
+                std.sys.Signals.wait(watcher, .Some(2_000_000))?
+            } catch {
+                _ => .None
+            }
+            if sig is .Some(_) {
+                cancel.cancel()
+                break
+            }
+        }
+        std.tasks.Task.join_ok(move exec_task)
+        Shared.with_mutex(stop_prog, { x => x = true })
+        std.tasks.Task.join_ok(move pt)
+    }
+    let snapshot_opt = Shared.with_mutex(out_res, { s => s.clone() })
+    let snapshot = match snapshot_opt {
+        .Some(r) => r?,
+        .None => fail fairsync.core.FairSyncError.Cancelled,
+    }
+    if show_progress {
+        let _ = try_write_out("\n")
+    }
+    if args.json {
+        print_json_snapshot(snapshot)?
+    } else if !args.quiet {
+        let msg = "Done: "
+        msg.push_u64(snapshot.files_completed)
+        msg.push(" files transferred (")
+        msg.push(format_bytes(snapshot.bytes_transferred))
+        msg.push("), ")
+        msg.push_u64(snapshot.files_failed)
+        msg.push(" failed.\n")
+        print(msg)?
+    }
+    snapshot.files_failed
+}
+
+priv fn print_plan_summary(plan: fairsync.core.SyncPlan, dry_run: bool) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = "Plan: "
+    msg.push_u64(plan.copy_to_right_count + plan.copy_to_left_count)
+    msg.push(" to copy (")
+    msg.push(format_bytes(plan.total_bytes_to_transfer))
+    msg.push("), ")
+    msg.push_u64(plan.delete_right_count + plan.delete_left_count)
+    msg.push(" to delete, ")
+    msg.push_u64(plan.dir_create_count)
+    msg.push(" dirs, ")
+    msg.push_u64(plan.conflict_count)
+    msg.push(" conflicts, ")
+    msg.push_u64(plan.unchanged_count)
+    msg.push(" unchanged\n")
+    print(msg)?
+    if dry_run {
+        let n: u64 = 0
+        let total_actionable: u64 = 0
+        for op in plan.ops {
+            if op.action != fairsync.core.SyncAction.Skip {
+                total_actionable += 1
+                if n < 50 {
+                    print("  [DRY-RUN] ${op.action}: ${op.rel_path}\n")?
+                    n += 1
+                }
+            }
+        }
+        if total_actionable > n {
+            let omitted = total_actionable - n
+            print("  ... and $omitted more operations\n")?
+        }
+    }
+}
+
+priv fn run_transfer_core(
+    mode: fairsync.core.SyncMode,
+    args: TransferArgs,
+    cancel: fairsync.core.CancelFlag,
+) -> u64 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc, http.Client, fairsync.core.CopyRangeSys } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let needs_db = mode == fairsync.core.SyncMode.TwoWay || args.checksum
+    let db: Option<fairsync.core.StateDb> = if needs_db {
+        let db_path = if args.db.is_empty() { default_db_path() } else { args.db.clone() }
+        .Some(fairsync.core.StateDb.open(db_path)?)
+    } else {
+        .None
+    }
+    defer { if move db is .Some(d) { fairsync.core.StateDb.close(move d) } }
+
+    let ignore_ws = !args.include_workspace
+    let left = resolve_backend(args.src, db, ignore_ws, args.trash)?
+    defer fairsync.core.backend_release(move left)
+    let right = resolve_backend(args.dst, db, ignore_ws, args.trash)?
+    defer fairsync.core.backend_release(move right)
+
+    let compare = if args.checksum {
+        fairsync.core.CompareMode.ContentHash
+    } else if args.size_only {
+        fairsync.core.CompareMode.SizeOnly
+    } else {
+        fairsync.core.CompareMode.TimeAndSize
+    }
+    let policy = parse_worker_flag(args.workers)?
+    let filter = build_filter(args.exclude, args.include, args.ignore_hidden)?
+
+    let del_policy = if !args.versioning_folder.trim().is_empty() {
+        fairsync.core.DeletionPolicy.Versioning
+    } else {
+        fairsync.core.DeletionPolicy.Permanent
+    }
+    let ver_folder: Option<str> = if args.versioning_folder.trim().is_empty() {
+        .None
+    } else {
+        .Some(args.versioning_folder.trim().clone())
+    }
+    let config = fairsync.core.SyncConfig {
+        pair_id: args.pair_id.clone(),
+        mode,
+        compare,
+        mtime_tolerance_secs: args.mtime_tolerance_secs,
+        dry_run: args.dry_run,
+        cleanup_temp_files: args.cleanup_temp,
+        deletion_policy: del_policy,
+        versioning_style: args.versioning_style,
+        versioning_folder: ver_folder,
+        max_delete: args.max_delete,
+        fsync_on_write: args.fsync,
+        skip_symlinks: true,
+        verify_checksum: args.verify,
+        use_trash: args.trash,
+        conflict_resolve: args.conflict_resolve,
+        hash_algo: args.hash_algo,
+        bwlimit_bps: args.bwlimit_bps,
+        preserve_perms: args.perms,
+        track_renames: args.track_renames,
+        delta_transfer: args.delta,
+    }
+    let sched_default = fairsync.core.SchedulerConfig.default()
+    let max_large = if args.max_large_file_workers > 0 {
+        args.max_large_file_workers
+    } else {
+        sched_default.max_large_file_workers
+    }
+    let small_threshold = if args.small_file_threshold_kib > 0 {
+        args.small_file_threshold_kib.saturating_mul(1024)
+    } else {
+        sched_default.small_file_threshold_bytes
+    }
+    let scheduler = fairsync.core.SchedulerConfig {
+        policy,
+        max_large_file_workers: max_large,
+        small_file_threshold_bytes: small_threshold,
+        ..sched_default
+    }
+    let engine = fairsync.core.SyncEngine.new(move config, move scheduler, move filter, share_db_opt(db))
+    defer fairsync.core.SyncEngine.release(move engine)
+
+    let events = fairsync.core.EventBus.new()
+    defer fairsync.core.EventBus.release(move events)
+    let metrics = fairsync.core.SyncMetrics.new()
+    defer fairsync.core.SyncMetrics.release(move metrics)
+
+    let show_output = !args.quiet && !args.json
+    if show_output {
+        print("Scanning ${fairsync.core.backend_name(left)} <-> ${fairsync.core.backend_name(right)} (mode: $mode, compare: $compare, workers: ${args.workers})...\n")?
+    }
+
+    let l2 = fairsync.core.backend_share(left)
+    defer fairsync.core.backend_release(move l2)
+    let r2 = fairsync.core.backend_share(right)
+    defer fairsync.core.backend_release(move r2)
+    let (_, _, plan) = engine.compare(l2, r2, events, cancel)?
+
+    if show_output {
+        let msg = "Plan: "
+        msg.push_u64(plan.copy_to_right_count + plan.copy_to_left_count)
+        msg.push(" to copy (")
+        msg.push(format_bytes(plan.total_bytes_to_transfer))
+        msg.push("), ")
+        msg.push_u64(plan.delete_right_count + plan.delete_left_count)
+        msg.push(" to delete, ")
+        msg.push_u64(plan.dir_create_count)
+        msg.push(" dirs, ")
+        msg.push_u64(plan.conflict_count)
+        msg.push(" conflicts, ")
+        msg.push_u64(plan.unchanged_count)
+        msg.push(" unchanged\n")
+        print(msg)?
+        if args.dry_run {
+            let n: u64 = 0
+            let total_actionable: u64 = 0
+            for op in plan.ops {
+                if op.action != fairsync.core.SyncAction.Skip {
+                    total_actionable += 1
+                    if n < 50 {
+                        print("  [DRY-RUN] ${op.action}: ${op.rel_path}\n")?
+                        n += 1
+                    }
+                }
+            }
+            if total_actionable > n {
+                let omitted = total_actionable - n
+                print("  ... and $omitted more operations\n")?
+            }
+        }
+    }
+
+    let l3 = fairsync.core.backend_share(left)
+    defer fairsync.core.backend_release(move l3)
+    let r3 = fairsync.core.backend_share(right)
+    defer fairsync.core.backend_release(move r3)
+    let show_progress = !args.quiet && !args.json && !args.dry_run
+    let snapshot_res: Result<fairsync.core.TelemetrySnapshot, fairsync.core.FairSyncError> = if show_progress {
+        let stop_prog = Shared.new_mutex<bool>(false)
+        let res = scope {
+            let pt = fork {
+                let m = metrics.share()
+                defer fairsync.core.SyncMetrics.release(move m)
+                let e = events.share()
+                defer fairsync.core.EventBus.release(move e)
+                let st = stop_prog.share()
+                defer Shared.release_mutex(move st)
+                progress_loop(m, e, st, true)
+            }
+            let r = try {
+                .Ok(engine.execute(l3, r3, plan, metrics, events, cancel)?)
+            } catch {
+                e => .Err(e)
+            }
+            Shared.with_mutex(stop_prog, { x => x = true })
+            std.tasks.Task.join_ok(move pt)
+            r
+        }
+        Shared.release_mutex(move stop_prog)
+        res
+    } else {
+        try { .Ok(engine.execute(l3, r3, plan, metrics, events, cancel)?) } catch { e => .Err(e) }
+    }
+    let snapshot = snapshot_res?
+    if show_progress {
+        let _ = try_write_out("\n")
+    }
+
+    if args.json {
+        print_json_snapshot(snapshot)?
+    } else if !args.quiet {
+        let done = "Done: "
+        done.push_u64(snapshot.files_completed)
+        done.push(" files transferred (")
+        done.push(format_bytes(snapshot.bytes_transferred))
+        done.push("), ")
+        done.push_u64(snapshot.files_failed)
+        done.push(" failed.\n")
+        print(done)?
+    }
+    snapshot.files_failed
+}
+
+priv fn print_json_snapshot(snap: fairsync.core.TelemetrySnapshot) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pretty = std.json.encode_pretty<fairsync.core.TelemetrySnapshot>(snap)
+    print("$pretty\n")?
+}
+
+priv fn print(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn run_ls(args: LsArgs) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, http.Client } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let filter = build_filter(args.exclude, args.include, args.ignore_hidden)?
+    let backend = resolve_ls_backend(args.target)?
+    defer fairsync.core.backend_release(move backend)
+    let cancel = fairsync.core.CancelFlag.new()
+    defer fairsync.core.CancelFlag.release(move cancel)
+    let entries = fairsync.core.backend_scan(backend, filter, cancel)?
+    if args.json {
+        let pretty = std.json.encode_pretty<Vec<fairsync.core.FileEntry>>(entries)
+        print("$pretty\n")?
+    } else {
+        for e in entries {
+            let line = ""
+            line.push_u64_pad_start(e.size, 12, std.text.Char(32))
+            line.push("  ")
+            match e.kind {
+                fairsync.core.EntryKind.Directory => line.push("<DIR>"),
+                fairsync.core.EntryKind.Symlink => line.push("<LNK>"),
+                fairsync.core.EntryKind.File => line.push("     "),
+            }
+            line.push("  ")
+            line.push(e.rel_path)
+            line.push("\n")
+            print(line)?
+        }
+    }
+}
+
+priv fn print_oauth_url(url: str) needs { std.sys.Stdio } {
+    let msg = "Open this URL in your browser to authorize FairSync:\n\n  "
+    msg.push(url)
+    msg.push("\n\nWaiting for localhost OAuth2 callback...\n")
+    try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn run_auth_gdrive(args: AuthArgs) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random, http.Client } fails { CliError, fairsync.core.FairSyncError, std.sys.IoError } {
+    let creds: fairsync.core.OAuthAppCredentials = if args.have_client_id && args.have_client_secret {
+        let c = fairsync.core.OAuthAppCredentials { client_id: args.client_id.clone(), client_secret: args.client_secret.clone() }
+        let saved = c.save_to_config_env()?
+        print("Saved OAuth app credentials to $saved (0600).\n")?
+        c
+    } else {
+        let loaded = fairsync.core.OAuthAppCredentials.load_for_gdrive()?
+        match loaded {
+            .Some(c) => c,
+            .None => fail fairsync.core.FairSyncError.Auth { message: "Missing Google Drive OAuth credentials. Pass --client-id/--client-secret or set them in ~/.config/fairsync/fairsync.env" }
+        }
+    }
+    let account = if args.account.is_empty() { "default" } else { args.account.clone() }
+    let _ = fairsync.core.authorize_google_drive_desktop(account, creds, { url => print_oauth_url(url) })?
+    print("Google Drive authorization saved for account '$account'.\n")?
+}
+
+test "parse_worker_policies" {
+    assert parse_worker_flag("auto")? is .AutoMax
+    let b = parse_worker_flag("balanced:75")?
+    assert b is .Balanced { max_cpu_pct } && max_cpu_pct >= 74.99 && max_cpu_pct <= 75.01
+    assert parse_worker_flag("8")? is .Fixed { workers } && workers == 8
+    let rejected = try { parse_worker_flag("0")?; false } catch { CliError { .. } => true }
+    assert rejected
+}
+
+test "parse cli sync flags" {
+    let p = parse_cli(["sync", "/tmp/a", "/tmp/b", "--dry-run", "--checksum", "--workers", "balanced:80"])?
+    assert p.kind == CliCommandKind.Sync
+    assert p.transfer.src == "/tmp/a" && p.transfer.dst == "/tmp/b"
+    assert p.transfer.dry_run && p.transfer.checksum && p.transfer.workers == "balanced:80"
+
+    let p2 = parse_cli(["copy", "/tmp/a", "gdrive:root", "--exclude", "*.log"])?
+    assert p2.kind == CliCommandKind.Copy
+    assert p2.transfer.exclude.len() == 1 && p2.transfer.exclude[0] == "*.log"
+
+    let p3 = parse_cli(["sync", "/tmp/a", "/tmp/b", "--max-large-file-workers", "1", "--small-file-threshold-kib=2048", "--max-delete=0", "--fsync", "--verify", "--trash", "--perms", "--track-renames", "--delta", "--bwlimit", "10M", "--hash-algo", "blake3", "--conflict-resolve", "newer", "--backup-dir", "/tmp/bak", "--versioning-style", "timestamp-file", "--mtime-tolerance", "5", "--no-cleanup-temp", "--include-google-workspace"])?
+    assert p3.transfer.max_large_file_workers == 1
+    assert p3.transfer.small_file_threshold_kib == 2048
+    assert p3.transfer.max_delete == .Some(0)
+    assert p3.transfer.fsync && p3.transfer.verify && p3.transfer.trash && p3.transfer.perms
+    assert p3.transfer.track_renames && p3.transfer.delta && !p3.transfer.cleanup_temp && p3.transfer.include_workspace
+    assert p3.transfer.bwlimit_bps == .Some(10 * 1024 * 1024)
+    assert p3.transfer.hash_algo == fairsync.core.HashAlgo.Blake3
+    assert p3.transfer.conflict_resolve == fairsync.core.ConflictResolve.PreferNewer
+    assert p3.transfer.versioning_folder == "/tmp/bak"
+    assert p3.transfer.versioning_style == fairsync.core.VersioningStyle.TimestampFile
+    assert p3.transfer.mtime_tolerance_secs == 5
+
+    // End-of-options separator `--` allows leading-dash paths.
+    let p4 = parse_cli(["copy", "--", "-src", "-dst"])?
+    assert p4.transfer.src == "-src" && p4.transfer.dst == "-dst"
+
+    // `update --delete` must be rejected explicitly rather than silently ignored.
+    let bad_upd = try { let _ = parse_cli(["update", "/a", "/b", "--delete"])?; false } catch { CliError { .. } => true }
+    assert bad_upd
+}
+
+test "parse bwlimit suffixes" {
+    assert parse_bwlimit("500")? == 500
+    assert parse_bwlimit("10K")? == 10 * 1024
+    assert parse_bwlimit("2MiB")? == 2 * 1024 * 1024
+    assert parse_bwlimit("3MB")? == 3_000_000
+    assert parse_bwlimit("1G")? == 1024 * 1024 * 1024
+    let bad = try { let _ = parse_bwlimit("abc")?; false } catch { CliError { .. } => true }
+    assert bad
+}
+
+test "format bytes" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(1024 * 1024) == "1.0 MiB"
+}
+
+test "cli sync end to end" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, http.Client.Stub(.empty()), fairsync.core.CopyRangeSys } {
+        std.sys.Fs.write("/alpha.txt", std.bytes.of_str("hello cli"))?
+        std.sys.Fs.write("/extra.txt", std.bytes.of_str("remove"))?
+        // prepare source under /a
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.rename("/alpha.txt", "/a/alpha.txt")?
+        std.sys.Fs.write("/b/extra.txt", std.bytes.of_str("remove"))?
+        let args = TransferArgs {
+            src: "/a", dst: "/b", dry_run: false, checksum: false, size_only: false, delete: false,
+            exclude: [], include: [], ignore_hidden: false, workers: "auto",
+            db: "/state.db", pair_id: "cli-test", verbose: false, quiet: true, json: false,
+            max_large_file_workers: 0, small_file_threshold_kib: 0,
+            max_delete: .None, fsync: false, verify: true, trash: false, perms: false,
+            track_renames: false, delta: false, cleanup_temp: true, include_workspace: false,
+            mtime_tolerance_secs: 2, versioning_folder: "",
+            versioning_style: fairsync.core.VersioningStyle.TimestampFolder,
+            conflict_resolve: fairsync.core.ConflictResolve.None,
+            hash_algo: fairsync.core.HashAlgo.Sha256,
+            bwlimit_bps: .None,
+        }
+        let failed = run_transfer(fairsync.core.SyncMode.Mirror, args)?
+        assert failed == 0
+        assert std.sys.Fs.read_text("/b/alpha.txt")? == "hello cli"
+        assert !std.sys.Fs.exists("/b/extra.txt")?
+    }
+}

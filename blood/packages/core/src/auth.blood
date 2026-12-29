@@ -1,0 +1,475 @@
+namespace fairsync.core
+
+const GOOGLE_AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+const GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+const DRIVE_SCOPE: str = "https://www.googleapis.com/auth/drive"
+
+@derive(Eq, std.Json)
+pub struct OAuthAppCredentials {
+    pub client_id: str
+    pub client_secret: str
+}
+
+@derive(Eq, std.Json)
+pub struct StoredDriveToken {
+    pub access_token: str
+    pub refresh_token: Option<str>
+    pub expires_at_unix: i64
+}
+
+@derive(std.Json)
+priv struct TokenResponse {
+    access_token: str
+    refresh_token: Option<str> = .None
+    expires_in: Option<u64> = .None
+}
+
+fn env_config_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let base = match xdg {
+        .Some(x) => if x.is_empty() { home_config_dir() } else { x.clone() },
+        .None => home_config_dir(),
+    }
+    std.path.join_in(std.path.host_flavor(), base, "fairsync")
+}
+
+priv fn home_config_dir() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME")
+    let home = match h {
+        .Some(x) => if x.is_empty() { "/tmp" } else { x.clone() },
+        .None => "/tmp",
+    }
+    std.path.join_in(std.path.host_flavor(), home, ".config")
+}
+
+pub fn config_env_path() -> str needs { std.sys.Env } {
+    std.path.join_in(std.path.host_flavor(), env_config_dir(), "fairsync.env")
+}
+
+pub fn token_store_path(account_id: str) -> str needs { std.sys.Env } {
+    let safe = ""
+    for i in 0..account_id.len() {
+        let c = account_id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            safe.push_byte(c)
+        } else {
+            safe.push_byte('_')
+        }
+    }
+    let name = "gdrive_$safe.json"
+    std.path.join_in(std.path.host_flavor(), env_config_dir(), name)
+}
+
+priv fn read_env_file(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } fails { FairSyncError } {
+    let ex = try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e) }
+    if !ex {
+        return .None
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail FairSyncError.Io { message: "read failed: $path" },
+        std.Malformed { .. } => fail FairSyncError.Io { message: "invalid UTF-8: $path" },
+    }
+    .Some(parse_env_str(raw))
+}
+
+pub fn parse_env_str(raw: str) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let line2 = try { std.text.strip_prefix(trimmed, "export ")? } catch { std.NotFound { .. } => trimmed.clone() }
+        let t = line2.trim()
+        let pair = try { std.text.split_once(t, "=")? } catch { std.NotFound { .. } => continue }
+        let key = pair.before.trim().clone()
+        let mut_val = pair.after.trim().clone()
+        let val = if mut_val.len() >= 2 && ((mut_val.starts_with("\"") && mut_val.ends_with("\"")) || (mut_val.starts_with("'") && mut_val.ends_with("'"))) {
+            mut_val[1..mut_val.len() - 1].clone()
+        } else {
+            mut_val.clone()
+        }
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key, val)
+        }
+    }
+    map
+}
+
+pub fn OAuthAppCredentials.load_for_gdrive() -> Option<OAuthAppCredentials> needs { std.sys.Env, std.sys.Fs } fails { FairSyncError } {
+    let cid_opt = std.sys.Env.var("FAIRSYNC_GDRIVE_CLIENT_ID")
+    let csec_opt = std.sys.Env.var("FAIRSYNC_GDRIVE_CLIENT_SECRET")
+    let mut_id: Option<str> = match cid_opt {
+        .Some(v) => if v.is_empty() { Option<str>.None } else { Option<str>.Some(v.clone()) },
+        .None => Option<str>.None,
+    }
+    let mut_sec: Option<str> = match csec_opt {
+        .Some(v) => if v.is_empty() { Option<str>.None } else { Option<str>.Some(v.clone()) },
+        .None => Option<str>.None,
+    }
+    if mut_id is .None || mut_sec is .None {
+        for path in [".env", config_env_path()] {
+            if mut_id is .Some(_) && mut_sec is .Some(_) {
+                break
+            }
+            if read_env_file(path)? is .Some(vars) {
+                if mut_id is .None {
+                    if vars.lookup("FAIRSYNC_GDRIVE_CLIENT_ID") is .Some(v) && !v.is_empty() {
+                        mut_id = .Some(v.clone())
+                    }
+                }
+                if mut_sec is .None {
+                    if vars.lookup("FAIRSYNC_GDRIVE_CLIENT_SECRET") is .Some(v) && !v.is_empty() {
+                        mut_sec = .Some(v.clone())
+                    }
+                }
+            }
+        }
+    }
+    match (mut_id, mut_sec) {
+        (.Some(id), .Some(sec)) => .Some(OAuthAppCredentials { client_id: id, client_secret: sec }),
+        _ => .None,
+    }
+}
+
+pub fn OAuthAppCredentials.save_to_config_env(c: OAuthAppCredentials) -> str needs { std.sys.Fs, std.sys.Env } fails { FairSyncError } {
+    let path = config_env_path()
+    let dir = env_config_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e) }
+    let content = ""
+    content.push("# FairSync configuration (managed with 0600 permissions)\n")
+    content.push("FAIRSYNC_GDRIVE_CLIENT_ID=")
+    content.push(c.client_id)
+    content.push("\nFAIRSYNC_GDRIVE_CLIENT_SECRET=")
+    content.push(c.client_secret)
+    content.push("\n")
+    write_private_file(path, content)?
+    path
+}
+
+fn write_private_file(path: str, content: str) needs { std.sys.Fs } fails { FairSyncError } {
+    let ex = try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e) }
+    if ex {
+        try { std.sys.Fs.remove(path)? } catch { e => fail io_error(e) }
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try { std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 0o600)? } catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, content)? } catch { e => fail io_error(e) }
+}
+
+pub fn StoredDriveToken.is_expired(t: StoredDriveToken) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    now >= t.expires_at_unix - 60
+}
+
+pub fn token_store_save_at(path: str, token: StoredDriveToken) needs { std.sys.Fs } fails { FairSyncError } {
+    let json = std.json.encode<StoredDriveToken>(token)
+    write_private_file(path, json)?
+}
+
+pub fn token_store_save(account_id: str, token: StoredDriveToken) needs { std.sys.Fs, std.sys.Env } fails { FairSyncError } {
+    let path = token_store_path(account_id)
+    let dir = env_config_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e) }
+    token_store_save_at(path, token)?
+}
+
+pub fn token_store_load_at(path: str) -> Option<StoredDriveToken> needs { std.sys.Fs } fails { FairSyncError } {
+    let ex = try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e) }
+    if !ex {
+        return .None
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail FairSyncError.Io { message: "read failed: $path" },
+        std.Malformed { .. } => fail FairSyncError.Io { message: "invalid UTF-8: $path" },
+    }
+    let tok = try { std.json.decode<StoredDriveToken>(raw)? } catch {
+        e => fail FairSyncError.Auth { message: "Corrupt token file: ${std.text.show(e)}" }
+    }
+    .Some(tok)
+}
+
+pub fn token_store_load(account_id: str) -> Option<StoredDriveToken> needs { std.sys.Fs, std.sys.Env } fails { FairSyncError } {
+    let path = token_store_path(account_id)
+    token_store_load_at(path)?
+}
+
+pub fn gdrive_access_token_for(account: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let env_tok = std.sys.Env.var("FAIRSYNC_GDRIVE_ACCESS_TOKEN")
+    if env_tok is .Some(t) && !t.is_empty() {
+        return t.clone()
+    }
+    let stored_opt = token_store_load(account)?
+    let stored = match stored_opt {
+        .Some(v) => v,
+        .None => fail FairSyncError.Auth { message: "No Google Drive token found for account '$account'. Run `fairsync auth gdrive` first." }
+    }
+    if stored.is_expired() {
+        let creds_opt = OAuthAppCredentials.load_for_gdrive()?
+        if creds_opt is .Some(creds) {
+            let fresh = refresh_google_drive_token(account, creds, stored)?
+            return fresh.access_token.clone()
+        }
+    }
+    stored.access_token.clone()
+}
+
+priv fn form_encode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    let first = true
+    for p in pairs {
+        if !first {
+            out.push("&")
+        }
+        first = false
+        std.url.encode_form(mut out, p.0)
+        out.push("=")
+        std.url.encode_form(mut out, p.1)
+    }
+    out
+}
+
+priv fn oauth_url_encode(s: str) -> str {
+    let out = ""
+    std.url.encode_form(mut out, s)
+    out
+}
+
+priv fn execute_form(url: str, form: str) -> http.ClientResponse needs { http.Client } fails { FairSyncError } {
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(form)
+    } catch {
+        e => fail FairSyncError.InvalidConfig { message: std.text.show(e) }
+    }
+    try { http.Client.execute(req)? } catch { e => fail http_error(e) }
+}
+
+priv fn parse_token_response(resp: http.ClientResponse) -> StoredDriveToken needs { std.sys.Clock } fails { FairSyncError } {
+    if resp.status != 200 {
+        let body = try { resp.text()? } catch { _ => "" }
+        if resp.status == 429 {
+            fail FairSyncError.RateLimited { retry_after_secs: .None, message: body }
+        }
+        fail FairSyncError.Auth { message: "OAuth2 token exchange failed (${resp.status}): $body" }
+    }
+    let tr: TokenResponse = try { resp.json<TokenResponse>()? } catch {
+        e => fail FairSyncError.Auth { message: "OAuth2 token response decode failed: ${std.text.show(e)}" }
+    }
+    let expires_in = tr.expires_in ?? 3600
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    StoredDriveToken {
+        access_token: tr.access_token.clone(),
+        refresh_token: tr.refresh_token.clone(),
+        expires_at_unix: now + expires_in.to_i64(),
+    }
+}
+
+/// Runs the OAuth2 Desktop PKCE flow on 127.0.0.1 and returns the token (caller persists).
+pub fn authorize_google_drive_flow(
+    creds: OAuthAppCredentials,
+    on_auth_url: str -> (),
+) -> StoredDriveToken needs { std.sys.Net, std.sys.Random, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch {
+        e => fail FairSyncError.Auth { message: "Failed to bind localhost callback: ${std.text.show(e)}" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        e => fail FairSyncError.Auth { message: "Failed to read callback port: ${std.text.show(e)}" }
+    }
+    let redirect_uri = "http://127.0.0.1:$port/callback"
+
+    let verifier_bytes = try { std.sys.Random.bytes(64)? } catch {
+        e => fail FairSyncError.Auth { message: "Random failed: ${std.text.show(e)}" }
+    }
+    let code_verifier = std.enc.base64_str(verifier_bytes, std.enc.Base64.UrlNoPad)
+    let challenge_digest = std.crypto.sha256(std.bytes.of_str(code_verifier))
+    let code_challenge = std.enc.base64_str(challenge_digest, std.enc.Base64.UrlNoPad)
+    let state_bytes = try { std.sys.Random.bytes(32)? } catch {
+        e => fail FairSyncError.Auth { message: "Random failed: ${std.text.show(e)}" }
+    }
+    let csrf_state = std.enc.base64_str(state_bytes, std.enc.Base64.UrlNoPad)
+
+    let params: Vec<(str, str)> = [
+        ("client_id", creds.client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("response_type", "code"),
+        ("scope", DRIVE_SCOPE),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("state", csrf_state.clone()),
+    ]
+    let auth_url = "$GOOGLE_AUTH_URL?${form_encode(params)}"
+    on_auth_url(auth_url)
+
+    let client = try { std.sys.Net.accept(listener)? } catch {
+        e => fail FairSyncError.Auth { message: "Callback accept failed: ${std.text.show(e)}" }
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let request_text = read_http_request(client, mut buf)?
+    let path_part = first_request_target(request_text) ?? fail FairSyncError.Auth { message: "Malformed HTTP callback request" }
+    let query = query_part(path_part)
+    let err_param = query_value(query, "error")?
+    let code = query_value(query, "code")?
+    let state = query_value(query, "state")?
+
+    let html = if err_param is .Some(_) {
+        "<html><body><h2>FairSync</h2><p>Authentication failed. You can close this window.</p></body></html>"
+    } else {
+        "<html><body><h2>FairSync</h2><p>Authentication successful! You can close this window and return to FairSync.</p></body></html>"
+    }
+    let response = ""
+    response.push("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+    response.push_u64(html.len())
+    response.push("\r\nConnection: close\r\n\r\n")
+    response.push(html)
+    let _ = try { std.sys.Net.send(client, response)? } catch { _ => () }
+
+    if err_param is .Some(e) {
+        fail FairSyncError.Auth { message: "Google OAuth error: $e" }
+    }
+    if state is .Some(s) {
+        if s != csrf_state {
+            fail FairSyncError.Auth { message: "OAuth CSRF state mismatch" }
+        }
+    } else {
+        fail FairSyncError.Auth { message: "OAuth CSRF state mismatch" }
+    }
+    let auth_code = code ?? fail FairSyncError.Auth { message: "Missing authorization code in callback" }
+
+    let form = form_encode([
+        ("client_id", creds.client_id.clone()),
+        ("client_secret", creds.client_secret.clone()),
+        ("code", auth_code),
+        ("code_verifier", code_verifier),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect_uri),
+    ])
+    let resp = execute_form(GOOGLE_TOKEN_URL, form)?
+    parse_token_response(resp)?
+}
+
+/// Runs the OAuth2 Desktop PKCE flow on 127.0.0.1 and persists the token.
+pub fn authorize_google_drive_desktop(
+    account_id: str,
+    creds: OAuthAppCredentials,
+    on_auth_url: str -> (),
+) -> StoredDriveToken needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, http.Client } fails { FairSyncError } {
+    let stored = authorize_google_drive_flow(creds, on_auth_url)?
+    token_store_save(account_id, StoredDriveToken {
+        access_token: stored.access_token.clone(),
+        refresh_token: stored.refresh_token.clone(),
+        expires_at_unix: stored.expires_at_unix,
+    })?
+    stored
+}
+
+pub fn refresh_google_drive_flow(
+    creds: OAuthAppCredentials,
+    existing: StoredDriveToken,
+) -> StoredDriveToken needs { std.sys.Clock, http.Client } fails { FairSyncError } {
+    let refresh: str = if existing.refresh_token is .Some(v) { v.clone() } else { fail FairSyncError.Auth { message: "No refresh_token available; please re-authenticate" } }
+    let form = form_encode([
+        ("client_id", creds.client_id.clone()),
+        ("client_secret", creds.client_secret.clone()),
+        ("refresh_token", refresh.clone()),
+        ("grant_type", "refresh_token"),
+    ])
+    let resp = execute_form(GOOGLE_TOKEN_URL, form)?
+    let fresh = parse_token_response(resp)?
+    StoredDriveToken {
+        access_token: fresh.access_token.clone(),
+        refresh_token: if fresh.refresh_token is .Some(_) { fresh.refresh_token.clone() } else { .Some(refresh) },
+        expires_at_unix: fresh.expires_at_unix,
+    }
+}
+
+pub fn refresh_google_drive_token(
+    account_id: str,
+    creds: OAuthAppCredentials,
+    existing: StoredDriveToken,
+) -> StoredDriveToken needs { std.sys.Clock, std.sys.Fs, std.sys.Env, http.Client } fails { FairSyncError } {
+    let updated = refresh_google_drive_flow(creds, existing)?
+    token_store_save(account_id, StoredDriveToken {
+        access_token: updated.access_token.clone(),
+        refresh_token: updated.refresh_token.clone(),
+        expires_at_unix: updated.expires_at_unix,
+    })?
+    updated
+}
+
+priv fn read_http_request(client: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs { std.sys.Net } fails { FairSyncError } {
+    let i: u64 = 0
+    while i < 4 {
+        let n = try { std.sys.Net.recv_upto(client, mut buf, 4096)? } catch {
+            e => fail FairSyncError.Auth { message: "Callback read failed: ${std.text.show(e)}" }
+        }
+        if n == 0 {
+            break
+        }
+        let txt = try { buf.to_str()? } catch { _ => "" }
+        if txt.contains("\r\n\r\n") || txt.contains("\n\n") || txt.contains("?") {
+            break
+        }
+        i += 1
+    }
+    try { buf.to_str()? } catch {
+        e => fail FairSyncError.Auth { message: "Malformed callback request: ${std.text.show(e)}" }
+    }
+}
+
+priv fn first_request_target(req: str) -> Option<str> {
+    let lines = req.lines()
+    if lines.is_empty() {
+        return .None
+    }
+    let parts = lines[0].split_whitespace()
+    if parts.len() < 2 {
+        return .None
+    }
+    .Some(parts[1].clone())
+}
+
+priv fn query_part(target: str) -> str {
+    let pair = try { std.text.split_once(target, "?")? } catch { std.NotFound { .. } => return "" }
+    pair.after.clone()
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> fails { FairSyncError } {
+    if query.is_empty() {
+        return .None
+    }
+    for part in query.split("&") {
+        let pair = try { std.text.split_once(part, "=")? } catch { std.NotFound { .. } => continue }
+        if pair.before == key {
+            let out = ""
+            try { std.url.decode_component(pair.after, mut out)? } catch {
+                e => fail FairSyncError.Auth { message: "Bad callback encoding: ${std.text.show(e)}" }
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+test "parse_env_handles_comments_quotes_and_exports" {
+    let raw = "\n# comment\nexport FAIRSYNC_GDRIVE_CLIENT_ID=\"abc-123\"\nFAIRSYNC_GDRIVE_CLIENT_SECRET='sec-456'\nEMPTY_KEY=\n"
+    let map = parse_env_str(raw)
+    assert map.lookup("FAIRSYNC_GDRIVE_CLIENT_ID") == .Some("abc-123")
+    assert map.lookup("FAIRSYNC_GDRIVE_CLIENT_SECRET") == .Some("sec-456")
+    assert map.lookup("EMPTY_KEY") == .None
+}
+
+test "token expiry" {
+    provide { std.sys.Clock.Fixed } {
+        let t = StoredDriveToken { access_token: "a", refresh_token: .None, expires_at_unix: 61 }
+        assert !t.is_expired()
+        let t2 = StoredDriveToken { access_token: "a", refresh_token: .None, expires_at_unix: 60 }
+        assert t2.is_expired()
+    }
+}

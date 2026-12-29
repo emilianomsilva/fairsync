@@ -1,0 +1,220 @@
+namespace fairsync.core
+
+/// Unified storage backend value. Two variants avoid trait objects.
+pub enum Backend {
+    Local(LocalBackend)
+    GDrive(GoogleDriveBackend)
+}
+
+pub fn Backend.local(move l: LocalBackend) -> Backend {
+    Backend.Local(move l)
+}
+
+pub fn backend_share(b: Backend) -> Backend {
+    match b {
+        .Local(l) => .Local(l.share()),
+        .GDrive(g) => .GDrive(g.share()),
+    }
+}
+
+pub fn backend_release(move b: Backend) needs { std.sys.Fs } {
+    match move b {
+        .Local(l) => LocalBackend.release(move l),
+        .GDrive(g) => GoogleDriveBackend.release(move g),
+    }
+}
+
+pub fn backend_name(b: Backend) -> str {
+    match b {
+        .Local(l) => l.name(),
+        .GDrive(g) => g.name(),
+    }
+}
+
+pub fn backend_local_root(b: Backend) -> Option<str> {
+    match b {
+        .Local(l) => .Some(l.root()),
+        .GDrive(_) => .None,
+    }
+}
+
+pub fn backend_lookup_id(b: Backend, rel_path: str) -> Option<str> {
+    match b {
+        .Local(_) => .None,
+        .GDrive(g) => g.lookup_id(rel_path),
+    }
+}
+
+pub fn backend_rename(b: Backend, from_rel: str, to_rel: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    match b {
+        .Local(l) => rename_local(l, from_rel, to_rel)?,
+        .GDrive(g) => g.move_or_rename(from_rel, to_rel)?,
+    }
+}
+
+pub fn backend_scan(
+    b: Backend,
+    filter: FilterRules,
+    cancel: CancelFlag,
+) -> Vec<FileEntry> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    backend_scan_opts(b, filter, cancel, true)?
+}
+
+pub fn backend_scan_opts(
+    b: Backend,
+    filter: FilterRules,
+    cancel: CancelFlag,
+    skip_symlinks: bool,
+) -> Vec<FileEntry> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    match b {
+        .Local(l) => scan_local_opts(l, filter, cancel, skip_symlinks)?,
+        .GDrive(g) => g.scan(filter, cancel)?,
+    }
+}
+
+pub fn backend_create_dir(b: Backend, rel_path: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    match b {
+        .Local(l) => create_dir_local(l, rel_path)?,
+        .GDrive(g) => g.create_dir(rel_path)?,
+    }
+}
+
+pub fn backend_delete_file(b: Backend, rel_path: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    backend_delete_file_opts(b, rel_path, false)?
+}
+
+pub fn backend_delete_file_opts(b: Backend, rel_path: str, use_trash: bool) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    match b {
+        .Local(l) => delete_file_local(l, rel_path)?,
+        .GDrive(g) => g.delete_file_opts(rel_path, use_trash)?,
+    }
+}
+
+pub fn backend_delete_dir(b: Backend, rel_path: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    backend_delete_dir_opts(b, rel_path, false)?
+}
+
+pub fn backend_delete_dir_opts(b: Backend, rel_path: str, use_trash: bool) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    match b {
+        .Local(l) => delete_dir_local(l, rel_path)?,
+        .GDrive(g) => g.delete_dir_opts(rel_path, use_trash)?,
+    }
+}
+
+pub fn backend_compute_hash(
+    b: Backend,
+    rel_path: str,
+    algo: HashAlgo,
+    cancel: CancelFlag,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    match b {
+        .Local(l) => compute_hash_local(l, rel_path, algo, cancel)?,
+        .GDrive(g) => g.compute_hash(rel_path, algo)?,
+    }
+}
+
+pub fn backend_copy_to_local(
+    b: Backend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    backend_copy_to_local_full(b, rel_path, dest_abs, mtime_ns, cancel, metrics, count_bytes, false, true, false, false, bw)?
+}
+
+pub fn backend_copy_to_local_opts(
+    b: Backend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    backend_copy_to_local_full(b, rel_path, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, false, false, bw)?
+}
+
+pub fn backend_copy_to_local_full(
+    b: Backend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    match b {
+        .Local(l) => {
+            let src_abs = l.resolve_rel(rel_path)
+            let _ = copy_local_transactional_full(src_abs, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+        }
+        .GDrive(g) => g.copy_to_local_full(rel_path, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, bw)?,
+    }
+}
+
+pub fn backend_copy_from_local(
+    b: Backend,
+    src_abs: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    backend_copy_from_local_full(b, src_abs, rel_path, mtime_ns, cancel, metrics, count_bytes, false, true, false, false, bw)?
+}
+
+pub fn backend_copy_from_local_opts(
+    b: Backend,
+    src_abs: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    backend_copy_from_local_full(b, src_abs, rel_path, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, false, false, bw)?
+}
+
+pub fn backend_copy_from_local_full(
+    b: Backend,
+    src_abs: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    match b {
+        .Local(l) => {
+            let dest_abs = l.resolve_rel(rel_path)
+            let _ = copy_local_transactional_full(src_abs, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+        }
+        .GDrive(g) => g.copy_from_local_full(src_abs, rel_path, mtime_ns, cancel, metrics, count_bytes, bw)?,
+    }
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "fairsync.gui"
+    entry: "fairsync.gui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["fairsync_window_*"]
+        linux: Link {
+            c_sources: ["window_controls.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+    deps: [
+        Dep { name: "fairsync.core", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

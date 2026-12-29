@@ -1,0 +1,387 @@
+namespace fairsync.core
+
+/// Glob-based include/exclude filter rules (similar to FreeFileSync / rsync).
+/// Patterns follow globset's default: `*` matches any byte sequence including `/`.
+pub struct FilterRules {
+    exclude: Vec<str>
+    include: Vec<str>
+    pub ignore_hidden: bool
+}
+
+pub fn FilterRules.default() -> FilterRules {
+    FilterRules {
+        exclude: ["*.fairsync_tmp", "*.ffs_tmp"],
+        include: [],
+        ignore_hidden: false,
+    }
+}
+
+pub fn FilterRules.new(
+    exclude_patterns: [str],
+    include_patterns: [str],
+    ignore_hidden: bool,
+) -> FilterRules fails { FairSyncError } {
+    let ex = Vec.with_capacity(exclude_patterns.len())
+    for pat in exclude_patterns {
+        let expanded = expand_glob(pat.clone())?
+        for alt in move expanded {
+            ex.push(move alt)
+        }
+    }
+    let inc = Vec.with_capacity(include_patterns.len())
+    for pat in include_patterns {
+        let expanded = expand_glob(pat.clone())?
+        for alt in move expanded {
+            inc.push(move alt)
+        }
+    }
+    FilterRules { exclude: move ex, include: move inc, ignore_hidden }
+}
+
+/// Returns true if rel_path (normalized with `/`) should be included.
+pub fn FilterRules.is_included(r: FilterRules, rel_path: str, is_dir: bool) -> bool {
+    if r.ignore_hidden && has_hidden_component(rel_path) {
+        return false
+    }
+    for pat in r.exclude {
+        if glob_match(pat, rel_path) {
+            return false
+        }
+    }
+    if is_dir {
+        return true
+    }
+    if r.include.is_empty() {
+        return true
+    }
+    for pat in r.include {
+        if glob_match(pat, rel_path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if any `/`-separated component of `p` begins with `.`.
+pub fn has_hidden_component(p: str) -> bool {
+    for part in p.split("/") {
+        if part.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+/// Expand simple `{a,b}` alternations into separate patterns.
+priv fn expand_glob(pat: str) -> Vec<str> fails { FairSyncError } {
+    validate_glob(pat)?
+    let out = Vec.new()
+    let start = find_brace(pat)
+    if start is .None {
+        out.push(pat.clone())
+        return out
+    }
+    let open = start ?? 0
+    let close = find_matching_brace(pat, open)
+    if close is .None {
+        fail FairSyncError.InvalidConfig { message: "Unclosed { in glob pattern" }
+    }
+    let end = close ?? pat.len()
+    if end <= open + 1 {
+        fail FairSyncError.InvalidConfig { message: "Empty {} in glob pattern" }
+    }
+    let prefix = if open > 0 { pat[0..open] } else { "" }
+    let suffix = if end + 1 < pat.len() { pat[end + 1..] } else { "" }
+    let inner = pat[open + 1..end].clone()
+    for part in inner.split(",") {
+        let built = ""
+        built.push(prefix)
+        built.push(part)
+        built.push(suffix)
+        let more = expand_glob(built)?
+        for item in move more {
+            out.push(move item)
+        }
+    }
+    if out.is_empty() {
+        fail FairSyncError.InvalidConfig { message: "Empty alternation in glob pattern" }
+    }
+    out
+}
+
+priv fn validate_glob(pat: str) -> () fails { FairSyncError } {
+    let bytes = std.bytes.of_str(pat)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '\\' {
+            if i + 1 >= bytes.len() {
+                fail FairSyncError.InvalidConfig { message: "Trailing escape in glob pattern" }
+            }
+            i += 2
+            continue
+        }
+        if c == '[' {
+            let j: u64 = i + 1
+            let closed = false
+            while j < bytes.len() {
+                if bytes[j] == '\\' {
+                    j += 2
+                    continue
+                }
+                if bytes[j] == ']' && j > i + 1 {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if !closed {
+                fail FairSyncError.InvalidConfig { message: "Unclosed [ in glob pattern" }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn find_brace(pat: str) -> Option<u64> {
+    let b = std.bytes.of_str(pat)
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '[' {
+            let j: u64 = i + 1
+            while j < b.len() {
+                if b[j] == '\\' {
+                    j += 2
+                    continue
+                }
+                if b[j] == ']' && j > i + 1 {
+                    break
+                }
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        if c == '{' && depth == 0 {
+            return .Some(i)
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn find_matching_brace(pat: str, open: u64) -> Option<u64> {
+    let b = std.bytes.of_str(pat)
+    let i: u64 = open + 1
+    let depth: u64 = 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '[' {
+            let j: u64 = i + 1
+            while j < b.len() {
+                if b[j] == '\\' {
+                    j += 2
+                    continue
+                }
+                if b[j] == ']' && j > i + 1 {
+                    break
+                }
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Zero-allocation iterative glob matcher over UTF-8 bytes.
+/// Supports `*` (collapsing runs), `?`, character classes `[...]`, and `\` escapes.
+pub fn glob_match(pat: str, text: str) -> bool {
+    let p = std.bytes.of_str(pat)
+    let t = std.bytes.of_str(text)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1
+            }
+            star_pi = .Some(pi)
+            star_ti = ti
+            continue
+        }
+        if pi < p.len() {
+            let c = p[pi]
+            if c == '?' {
+                pi += 1
+                ti += 1
+                continue
+            }
+            if c == '\\' && pi + 1 < p.len() {
+                if p[pi + 1] == t[ti] {
+                    pi += 2
+                    ti += 1
+                    continue
+                }
+            } else if c == '[' {
+                if class_end(p, pi) is .Some(end) {
+                    if class_match(p, pi + 1, end, t[ti]) {
+                        pi = end + 1
+                        ti += 1
+                        continue
+                    }
+                } else if t[ti] == c {
+                    pi += 1
+                    ti += 1
+                    continue
+                }
+            } else if c == t[ti] {
+                pi += 1
+                ti += 1
+                continue
+            }
+        }
+        if star_pi is .Some(sp) {
+            star_ti += 1
+            ti = star_ti
+            pi = sp
+            continue
+        }
+        return false
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+priv fn class_end(pat: [u8], start: u64) -> Option<u64> {
+    let i: u64 = start + 1
+    if i < pat.len() && (pat[i] == '!' || pat[i] == '^') {
+        i += 1
+    }
+    if i < pat.len() && pat[i] == ']' {
+        i += 1
+    }
+    while i < pat.len() {
+        if pat[i] == '\\' {
+            i += 2
+            continue
+        }
+        if pat[i] == ']' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn class_match(pat: [u8], start: u64, end: u64, ch: u8) -> bool {
+    let i: u64 = start
+    let neg = i < end && (pat[i] == '!' || pat[i] == '^')
+    if neg {
+        i += 1
+    }
+    let matched = false
+    while i < end {
+        let c = pat[i]
+        if c == '\\' && i + 1 < end {
+            if pat[i + 1] == ch { return !neg }
+            i += 2
+            continue
+        }
+        if i + 2 < end && pat[i + 1] == '-' {
+            let lo = c
+            let hi = pat[i + 2]
+            if ch >= lo && ch <= hi {
+                return !neg
+            }
+            i += 3
+            continue
+        }
+        if c == ch {
+            return !neg
+        }
+        i += 1
+    }
+    neg
+}
+
+test "filter_excludes_and_includes" {
+    let rules = FilterRules.new(
+        ["*.tmp", "target/**"],
+        ["*.rs", "*.md"],
+        true,
+    )?
+    assert rules.is_included("src/main.rs", false)
+    assert !rules.is_included("src/main.txt", false)
+    assert !rules.is_included("target/debug/app.rs", false)
+    assert !rules.is_included(".git/config", false)
+    assert rules.is_included("src", true)
+    assert rules.is_included("src/nested/main.rs", false)
+    assert !rules.is_included("x.tmp", false)
+}
+
+test "filter_braces_and_classes" {
+    let rules = FilterRules.new(["{a,b}.log", "file[0-9].txt"], [], false)?
+    assert rules.is_included("a.log", false) == false
+    assert rules.is_included("b.log", false) == false
+    assert rules.is_included("c.log", false) == true
+    assert rules.is_included("file3.txt", false) == false
+    assert rules.is_included("filex.txt", false) == true
+}
+
+test "filter_ignore_hidden_checks_all_ancestors" {
+    let rules = FilterRules.new([], [], true)?
+    assert !rules.is_included(".git/config", false)
+    assert !rules.is_included("a/.secret/file.txt", false)
+    assert !rules.is_included("a/.env", false)
+    assert !rules.is_included(".hidden_dir", true)
+    assert rules.is_included("a/b/file.txt", false)
+    assert rules.is_included("a/not.hidden/file.txt", false)
+}
+
+test "glob_match_edge_cases_and_backtracking" {
+    assert glob_match("", "")
+    assert glob_match("*", "")
+    assert glob_match("***", "anything/at/all")
+    assert !glob_match("", "a")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+    assert glob_match("[!0-9]*.txt", "alpha1.txt")
+    assert !glob_match("[!0-9]*.txt", "1alpha.txt")
+    assert glob_match("a\\*b", "a*b")
+    assert !glob_match("a\\*b", "axb")
+    assert glob_match("src/**/*.blood", "src/core/engine.blood")
+    assert glob_match("*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+    assert !glob_match("*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+}

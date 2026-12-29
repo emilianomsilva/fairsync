@@ -1,0 +1,131 @@
+namespace fairsync.gui
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, http.Client.Host, std.os.Libc, fairsync.core.CopyRangeSys, WindowControlSys } {
+        run_gui()
+    }
+}
+
+pub fn window_spec(dark_mode: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1360.0, h: 880.0 }
+            min: .Some(ui.app.Size { w: 960.0, h: 640.0 })
+            close: .Close
+        }
+        theme: if dark_mode { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    }
+}
+
+pub fn window_title() -> str {
+    "FairSync — Multi-Threaded Sync & Backup"
+}
+
+priv fn run_gui() -> u8 needs {
+    ui.WindowHost,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Random,
+    std.os.Libc,
+    std.tasks.Tasks,
+    fairsync.core.CopyRangeSys,
+    WindowControlSys,
+} {
+    let settings = load_settings()
+    let profiles = load_profiles()
+    let state = GuiState.new(settings, profiles)
+
+    let commands = Shared.new_mutex<std.VecDeque<GuiCommand>>(std.VecDeque.with_capacity<GuiCommand>(16))
+    defer Shared.release_mutex(move commands)
+    let updates = Shared.new_mutex<std.VecDeque<GuiUpdate>>(std.VecDeque.with_capacity<GuiUpdate>(64))
+    defer Shared.release_mutex(move updates)
+    let live = Shared.new_mutex<fairsync.core.TelemetrySnapshot>(fairsync.core.TelemetrySnapshot {})
+    defer Shared.release_mutex(move live)
+    let cancel_state = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move cancel_state)
+    let stop = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move stop)
+
+    scope {
+        let worker = fork {
+            let c = commands.share()
+            defer Shared.release_mutex(move c)
+            let u = updates.share()
+            defer Shared.release_mutex(move u)
+            let l = live.share()
+            defer Shared.release_mutex(move l)
+            let ca = cancel_state.share()
+            defer Shared.release_mutex(move ca)
+            let st = stop.share()
+            defer Shared.release_mutex(move st)
+            worker_main(c, u, l, ca, st)
+        }
+        let runner = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+        defer runner.close()
+        runner.set_quit_policy(.LastWindowClosed)
+        runner.wake_now()
+        let opened = false
+        let code: u8 = 0u8
+        let running = true
+        while running {
+            let more = runner.next(
+                mut state,
+                { s, mut sh => {
+                    sh.window_with(ui.app.MAIN, window_title(), window_spec(s.settings.dark_mode))
+                } },
+                { _w, s, mut v => draw_app(s, mut v, live) },
+                { mut s, move msg, mut cmds => handle_gui(mut s, move msg, mut cmds, commands, updates, live, cancel_state) },
+            )
+            if !opened {
+                if runner.is_open(ui.app.MAIN) {
+                    state.window_handle = runner.window_handle(ui.app.MAIN)
+                    opened = true
+                } else if runner.has_open_error(ui.app.MAIN) || !more {
+                    code = 2u8
+                    running = false
+                    break
+                }
+            }
+            if !more {
+                running = false
+            }
+        }
+        Shared.with_mutex(stop, { x => x = true })
+        Shared.with_mutex(cancel_state, { x => x = true })
+        std.tasks.Task.join_ok(move worker)
+        code
+    }
+}
+
+test "gui headless draw smoke" {
+    provide { ui.WindowHost } {
+        let live = Shared.new_mutex<fairsync.core.TelemetrySnapshot>(fairsync.core.TelemetrySnapshot {})
+        defer Shared.release_mutex(move live)
+        let state = GuiState.new(AppSettings.default(), [])
+        let w = ui.Scene.open<GuiMsg>(64, 1360.0, 880.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, { s, mut v => draw_app(s, mut v, live) })
+        assert state.settings.dark_mode
+    }
+}
+
+test "gui window spec follows theme and enforces minimum size" {
+    let light = window_spec(false)
+    assert ui.app.theme_eq(light.theme, ui.tokens.Theme.Light)
+    match light.kind {
+        .Standard { initial_size, min, close, .. } => {
+            assert initial_size.w == 1360.0 && initial_size.h == 880.0
+            match min {
+                .Some(m) => assert m.w == 960.0 && m.h == 640.0,
+                .None => assert false,
+            }
+            assert close == ui.app.ClosePolicy.Close
+        }
+        _ => assert false,
+    }
+    let dark = window_spec(true)
+    assert ui.app.theme_eq(dark.theme, ui.tokens.Theme.Dark)
+}

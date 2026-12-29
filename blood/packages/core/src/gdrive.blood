@@ -1,0 +1,1768 @@
+namespace fairsync.core
+
+const DRIVE_API_BASE: str = "https://www.googleapis.com/drive/v3"
+const DRIVE_UPLOAD_BASE: str = "https://www.googleapis.com/upload/drive/v3"
+const RESUMABLE_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024
+const UPLOAD_CHUNK_BYTES: u64 = 2 * 1024 * 1024
+const MAX_CHUNK_RETRIES: u32 = 4
+const SCAN_PARENT_BATCH: u64 = 20
+const MULTIPART_BOUNDARY: str = "fairsync_b0undary_9f4c2a7e1d8b3e506a1c"
+const FOLDER_MIME: str = "application/vnd.google-apps.folder"
+const WORKSPACE_MIME_PREFIX: str = "application/vnd.google-apps."
+
+@derive(Eq, std.Json)
+pub struct DriveChangeItem {
+    pub file_id: str
+    pub removed: bool
+    pub name: Option<str>
+    pub trashed: bool
+}
+
+@derive(Eq)
+pub struct GoogleDriveConfig {
+    pub account_id: str
+    pub root_folder_id: str
+    pub access_token: str
+    pub ignore_google_workspace_docs: bool
+    pub refresh_token: Option<str> = .None
+    pub expires_at_unix: i64 = 0
+    pub oauth_creds: Option<OAuthAppCredentials> = .None
+    pub token_store_path: Option<str> = .None
+    pub use_trash: bool = false
+}
+
+priv struct DriveTokenState {
+    access_token: str
+    refresh_token: Option<str>
+    expires_at_unix: i64
+}
+
+@derive(std.Json)
+priv struct DriveFileItem {
+    id: str
+    name: str
+    mimeType: str
+    size: Option<str> = .None
+    modifiedTime: Option<str> = .None
+    sha256Checksum: Option<str> = .None
+    parents: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct DriveFilesListResp {
+    nextPageToken: Option<str> = .None
+    files: Vec<DriveFileItem> = []
+}
+
+@derive(std.Json)
+priv struct StartPageTokenResp {
+    startPageToken: str
+}
+
+@derive(std.Json)
+priv struct IdResp {
+    id: str
+}
+
+@derive(std.Json)
+priv struct DriveChangesListResp {
+    nextPageToken: Option<str> = .None
+    newStartPageToken: Option<str> = .None
+    changes: Vec<DriveChangeRaw> = []
+}
+
+@derive(std.Json)
+priv struct DriveChangeRaw {
+    fileId: str
+    removed: Option<bool> = .None
+    file: Option<DriveChangeFileMeta> = .None
+}
+
+@derive(std.Json)
+priv struct DriveChangeFileMeta {
+    name: Option<str> = .None
+    trashed: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct HashResp {
+    sha256Checksum: Option<str> = .None
+    md5Checksum: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ParentsResp {
+    parents: Option<Vec<str>> = .None
+}
+
+/// Native Google Drive v3 backend.
+pub struct GoogleDriveBackend {
+    account_id: str
+    root_folder_id: str
+    token_state: Shared<Mutex<DriveTokenState>>
+    oauth_creds: Option<OAuthAppCredentials>
+    token_store_path: Option<str>
+    refresh_lock: Shared<Mutex<bool>>
+    ignore_google_workspace_docs: bool
+    use_trash: bool
+    state_db: Option<StateDb>
+    path_to_id: Shared<Mutex<Map<str, str>>>
+    parent_creation_lock: Shared<Mutex<bool>>
+    display_name: str
+}
+
+pub fn GoogleDriveBackend.new(config: GoogleDriveConfig, move state_db: Option<StateDb>) -> GoogleDriveBackend {
+    let disp = "gdrive:"
+    disp.push(config.account_id)
+    disp.push(":")
+    disp.push(config.root_folder_id)
+    GoogleDriveBackend {
+        account_id: config.account_id.clone(),
+        root_folder_id: config.root_folder_id.clone(),
+        token_state: Shared.new_mutex<DriveTokenState>(DriveTokenState {
+            access_token: config.access_token.clone(),
+            refresh_token: config.refresh_token.clone(),
+            expires_at_unix: config.expires_at_unix,
+        }),
+        oauth_creds: config.oauth_creds.clone(),
+        token_store_path: config.token_store_path.clone(),
+        refresh_lock: Shared.new_mutex<bool>(false),
+        ignore_google_workspace_docs: config.ignore_google_workspace_docs,
+        use_trash: config.use_trash,
+        state_db,
+        path_to_id: Shared.new_mutex<Map<str, str>>(Map.new()),
+        parent_creation_lock: Shared.new_mutex<bool>(false),
+        display_name: disp,
+    }
+}
+
+pub fn GoogleDriveBackend.share(g: GoogleDriveBackend) -> GoogleDriveBackend {
+    let db: Option<StateDb> = match g.state_db {
+        .Some(d) => .Some(d.share()),
+        .None => .None,
+    }
+    GoogleDriveBackend {
+        account_id: g.account_id.clone(),
+        root_folder_id: g.root_folder_id.clone(),
+        token_state: g.token_state.share(),
+        oauth_creds: g.oauth_creds.clone(),
+        token_store_path: g.token_store_path.clone(),
+        refresh_lock: g.refresh_lock.share(),
+        ignore_google_workspace_docs: g.ignore_google_workspace_docs,
+        use_trash: g.use_trash,
+        state_db: db,
+        path_to_id: g.path_to_id.share(),
+        parent_creation_lock: g.parent_creation_lock.share(),
+        display_name: g.display_name.clone(),
+    }
+}
+
+pub fn GoogleDriveBackend.release(move g: GoogleDriveBackend) needs { std.sys.Fs } {
+    Shared.release_mutex(move g.token_state)
+    Shared.release_mutex(move g.refresh_lock)
+    Shared.release_mutex(move g.path_to_id)
+    Shared.release_mutex(move g.parent_creation_lock)
+    match move g.state_db {
+        .Some(d) => d.close(),
+        .None => (),
+    }
+}
+
+pub fn GoogleDriveBackend.name(g: GoogleDriveBackend) -> str {
+    g.display_name.clone()
+}
+
+pub fn GoogleDriveBackend.update_access_token(g: GoogleDriveBackend, move new_token: str) {
+    Shared.with_mutex(g.token_state, { s => s.access_token = new_token.clone() })
+}
+
+priv fn bearer(g: GoogleDriveBackend) -> str {
+    Shared.with_mutex(g.token_state, { s => s.access_token.clone() })
+}
+
+priv fn ensure_fresh_token(g: GoogleDriveBackend) -> str needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+    let (cur_token, cur_exp, has_refresh) = Shared.with_mutex(g.token_state, { s =>
+        (s.access_token.clone(), s.expires_at_unix, s.refresh_token is .Some(_))
+    })
+    if g.oauth_creds is .None || !has_refresh || cur_exp <= 0 || now_unix < cur_exp - 60 {
+        return cur_token
+    }
+    let _ = refresh_token_locked(g, cur_token.clone(), false)?
+    bearer(g)
+}
+
+priv fn try_refresh_after_401(g: GoogleDriveBackend, failed_token: str) -> bool needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    if g.oauth_creds is .None {
+        return false
+    }
+    let has_refresh = Shared.with_mutex(g.token_state, { s => s.refresh_token is .Some(_) })
+    if !has_refresh {
+        return false
+    }
+    let res: Result<bool, FairSyncError> = try {
+        .Ok(refresh_token_locked(g, failed_token, true)?)
+    } catch {
+        _ => .Err(FairSyncError.Auth { message: "refresh failed" })
+    }
+    match res {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+priv fn refresh_token_locked(
+    g: GoogleDriveBackend,
+    expected_old: str,
+    force: bool,
+) -> bool needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let creds = match g.oauth_creds {
+        .Some(c) => c.clone(),
+        .None => return false,
+    }
+    let res: Result<bool, FairSyncError> = Shared.with_mutex(g.refresh_lock, { _lock =>
+        try {
+            let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+            let snapshot = Shared.with_mutex(g.token_state, { s =>
+                StoredDriveToken {
+                    access_token: s.access_token.clone(),
+                    refresh_token: s.refresh_token.clone(),
+                    expires_at_unix: s.expires_at_unix,
+                }
+            })
+            if force && snapshot.access_token != expected_old {
+                return .Ok(true)
+            }
+            if !force && snapshot.expires_at_unix > 0 && now_unix < snapshot.expires_at_unix - 60 {
+                return .Ok(true)
+            }
+            if snapshot.refresh_token is .None {
+                return .Ok(false)
+            }
+            let updated = refresh_google_drive_flow(creds, snapshot)?
+            Shared.with_mutex(g.token_state, { s =>
+                s.access_token = updated.access_token.clone()
+                s.refresh_token = updated.refresh_token.clone()
+                s.expires_at_unix = updated.expires_at_unix
+            })
+            if g.token_store_path is .Some(tp) && !tp.is_empty() {
+                try {
+                    token_store_save_at(tp.clone(), updated)?
+                } catch {
+                    _ => ()
+                }
+            }
+            .Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+    })
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn GoogleDriveBackend.lookup_id(g: GoogleDriveBackend, rel_path: str) -> Option<str> {
+    Shared.with_mutex(g.path_to_id, { m => m.lookup_str(rel_path) })
+}
+
+priv fn remember_id(g: GoogleDriveBackend, rel_path: str, id: str) {
+    Shared.with_mutex(g.path_to_id, { m => m.insert(rel_path.clone(), id.clone()) })
+}
+
+priv fn forget_id(g: GoogleDriveBackend, rel_path: str) {
+    Shared.with_mutex(g.path_to_id, { m => let _ = m.remove(rel_path) })
+}
+
+priv fn replace_path_map(g: GoogleDriveBackend, new_map: Map<str, str>) {
+    Shared.with_mutex(g.path_to_id, { m =>
+        m.clear()
+        new_map.for_each { k, v => m.insert(k.clone(), v.clone()) }
+    })
+}
+
+priv fn account_id(g: GoogleDriveBackend) -> str {
+    g.account_id.clone()
+}
+
+priv fn root_folder_id(g: GoogleDriveBackend) -> str {
+    g.root_folder_id.clone()
+}
+
+priv fn json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn decode_json<T: std.Json>(text: str) -> T fails { FairSyncError } {
+    try { std.json.decode<T>(text)? } catch {
+        e => fail FairSyncError.InvalidConfig { message: "Invalid Drive JSON: ${std.text.show(e)}" }
+    }
+}
+
+priv fn body_text(resp: http.ClientResponse) -> str {
+    try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+}
+
+priv fn parse_retry_after(v: Option<str>) -> Option<u64> {
+    if v is .Some(s) {
+        let n = try { std.num.parse_u64(s)? } catch { _ => return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn map_api_error(status: u16, move body: str, retry_after: Option<u64>) -> FairSyncError {
+    if status == 429 || (status == 403 && (body.contains("rateLimitExceeded") || body.contains("userRateLimitExceeded"))) {
+        FairSyncError.RateLimited { retry_after_secs: retry_after, message: body }
+    } else if status == 401 {
+        FairSyncError.Auth { message: "Google Drive unauthorized: $body" }
+    } else {
+        FairSyncError.RemoteApi { status, message: body }
+    }
+}
+
+priv fn error_from_response(resp: http.ClientResponse) -> FairSyncError {
+    let retry = parse_retry_after(resp.header("retry-after"))
+    let body = body_text(resp)
+    map_api_error(resp.status, body, retry)
+}
+
+priv fn bearer_request(move req: http.ClientRequest, token: str) -> http.ClientRequest fails { FairSyncError } {
+    try {
+        req.with_bearer(token)?
+    } catch {
+        e => fail FairSyncError.InvalidConfig { message: std.text.show(e) }
+    }
+}
+
+priv fn with_header_mapped(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { FairSyncError } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        e => fail FairSyncError.InvalidConfig { message: std.text.show(e) }
+    }
+}
+
+priv fn execute_req(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { FairSyncError } {
+    try { http.Client.execute(req)? } catch { e => fail http_error(e) }
+}
+
+priv fn drive_get(url: str, token: str) -> http.ClientResponse needs { http.Client } fails { FairSyncError } {
+    let req = bearer_request(http.ClientRequest.get(url), token)?
+    execute_req(req)?
+}
+
+priv fn drive_get_authed(g: GoogleDriveBackend, url: str) -> http.ClientResponse needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let token = ensure_fresh_token(g)?
+    let resp = drive_get(url.clone(), token.clone())?
+    if resp.status == 401 && try_refresh_after_401(g, token) {
+        let fresh = bearer(g)
+        return drive_get(url, fresh)?
+    }
+    resp
+}
+
+priv fn drive_delete_authed(g: GoogleDriveBackend, url: str) -> http.ClientResponse needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let token = ensure_fresh_token(g)?
+    let req = bearer_request(http.ClientRequest.delete(url.clone()), token.clone())?
+    let resp = execute_req(req)?
+    if resp.status == 401 && try_refresh_after_401(g, token) {
+        let fresh = bearer(g)
+        let req2 = bearer_request(http.ClientRequest.delete(url), fresh)?
+        return execute_req(req2)?
+    }
+    resp
+}
+
+priv fn drive_json_authed(
+    g: GoogleDriveBackend,
+    method: http.Method,
+    url: str,
+    payload: str,
+) -> http.ClientResponse needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let token = ensure_fresh_token(g)?
+    let req = bearer_request(http.ClientRequest.new(method, url.clone()), token.clone())?
+    let req2 = with_header_mapped(req, "Content-Type", "application/json")?
+    let resp = execute_req(req2.with_json_body(payload.clone()))?
+    if resp.status == 401 && try_refresh_after_401(g, token) {
+        let fresh = bearer(g)
+        let r1 = bearer_request(http.ClientRequest.new(method, url), fresh)?
+        let r2 = with_header_mapped(r1, "Content-Type", "application/json")?
+        return execute_req(r2.with_json_body(payload))?
+    }
+    resp
+}
+
+pub fn parse_range_last_byte(header: str) -> Option<u64> {
+    let trimmed = header.trim()
+    let after_prefix = if trimmed.starts_with("bytes=") {
+        trimmed[6..].clone()
+    } else if trimmed.starts_with("bytes ") {
+        trimmed[6..].clone()
+    } else {
+        return .None
+    }
+    let dash_pair = try { std.text.split_once(after_prefix, "-")? } catch { std.NotFound { .. } => return .None }
+    let after_dash = dash_pair.after.trim()
+    let raw_end = try {
+        let slash = std.text.split_once(after_dash, "/")?
+        slash.before.trim().clone()
+    } catch {
+        std.NotFound { .. } => after_dash.clone()
+    }
+    if raw_end.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_u64(raw_end)?) } catch { _ => .None }
+}
+
+priv fn query_url(base: str, params: Vec<(str, str)>) -> str {
+    let url = base.clone()
+    let first = true
+    for p in params {
+        if first {
+            url.push("?")
+            first = false
+        } else {
+            url.push("&")
+        }
+        std.url.encode_form(mut url, p.0)
+        url.push("=")
+        std.url.encode_form(mut url, p.1)
+    }
+    url
+}
+
+pub fn GoogleDriveBackend.refresh_start_page_token(g: GoogleDriveBackend) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FairSyncError } {
+    let url = query_url("$DRIVE_API_BASE/changes/startPageToken", [("supportsAllDrives", "true")])
+    let resp = drive_get_authed(g, url)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail error_from_response(resp)
+    }
+    let parsed: StartPageTokenResp = decode_json(body_text(resp))?
+    if g.state_db is .Some(db) {
+        db.set_drive_token(account_id(g), parsed.startPageToken.clone())?
+    }
+    parsed.startPageToken
+}
+
+pub fn GoogleDriveBackend.fetch_incremental_changes(g: GoogleDriveBackend) -> Vec<DriveChangeItem> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FairSyncError } {
+    let account = account_id(g)
+    let token_opt: Option<str> = if g.state_db is .Some(db) {
+        db.get_drive_token(account)?
+    } else {
+        .None
+    }
+    let mut_page = match token_opt {
+        .Some(t) => t.clone(),
+        .None => {
+            let _ = g.refresh_start_page_token()?
+            return []
+        }
+    }
+    let out: Vec<DriveChangeItem> = []
+    loop {
+        let url = query_url("$DRIVE_API_BASE/changes", [
+            ("pageToken", mut_page.clone()),
+            ("supportsAllDrives", "true"),
+            ("includeItemsFromAllDrives", "true"),
+            ("fields", "nextPageToken,newStartPageToken,changes(fileId,removed,file(name,trashed))"),
+        ])
+        let resp = drive_get_authed(g, url)?
+        if resp.status < 200 || resp.status >= 300 {
+            fail error_from_response(resp)
+        }
+        let parsed: DriveChangesListResp = decode_json(body_text(resp))?
+        for c in parsed.changes {
+            let removed = match c.removed { .Some(v) => v, .None => false }
+            let name: Option<str> = if c.file is .Some(f) { f.name.clone() } else { .None }
+            let trashed = if c.file is .Some(f) { f.trashed ?? false } else { false }
+            out.push(DriveChangeItem { file_id: c.fileId.clone(), removed, name, trashed })
+        }
+        if parsed.nextPageToken is .Some(next) {
+            if !next.is_empty() {
+                mut_page = next.clone()
+                continue
+            }
+        }
+        if parsed.newStartPageToken is .Some(ns) && g.state_db is .Some(db) {
+            db.set_drive_token(account_id(g), ns.clone())?
+        }
+        break
+    }
+    out
+}
+
+priv fn create_drive_folder(g: GoogleDriveBackend, name: str, parent_id: str) -> str needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let payload = "{\"name\":${json_quote(name)},\"mimeType\":\"$FOLDER_MIME\",\"parents\":[${json_quote(parent_id)}]}"
+    let url = query_url("$DRIVE_API_BASE/files", [("supportsAllDrives", "true"), ("fields", "id")])
+    let resp = drive_json_authed(g, http.Method.Post, url, payload)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail error_from_response(resp)
+    }
+    let created: IdResp = decode_json(body_text(resp))?
+    created.id
+}
+
+priv fn ensure_parent_folder_id(g: GoogleDriveBackend, rel_path: str) -> str needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let root_id = root_folder_id(g)
+    let parts: Vec<str> = []
+    for p in rel_path.split("/") {
+        if !p.is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() <= 1 {
+        return root_id
+    }
+    let last_index = parts.len() - 1
+    // Fast path: parent already cached.
+    let parent_key = ""
+    let ki = 0
+    while ki < last_index {
+        if ki > 0 { parent_key.push("/") }
+        parent_key.push(parts[ki].clone())
+        ki += 1
+    }
+    if g.lookup_id(parent_key) is .Some(existing) {
+        return existing.clone()
+    }
+    // Serialize folder creation so parallel uploads never duplicate folders.
+    let res: Result<str, FairSyncError> = Shared.with_mutex(g.parent_creation_lock, { _lock =>
+        try {
+            let current_parent = root_id.clone()
+            let current_path = ""
+            let i = 0
+            while i < last_index {
+                let dir_name = parts[i].clone()
+                if !current_path.is_empty() {
+                    current_path.push("/")
+                }
+                current_path.push(dir_name.clone())
+                let cached = g.lookup_id(current_path.clone())
+                if cached is .Some(existing) {
+                    current_parent = existing.clone()
+                    i += 1
+                    continue
+                }
+                let created_id = create_drive_folder(g, dir_name, current_parent)?
+                remember_id(g, current_path.clone(), created_id.clone())
+                current_parent = created_id
+                i += 1
+            }
+            .Ok(current_parent)
+        } catch {
+            e => .Err(e)
+        }
+    })
+    match res {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn escape_drive_query_literal(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\'' || c == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    out
+}
+
+priv fn build_parents_query(folder_ids: [str]) -> str {
+    if folder_ids.len() == 1 {
+        let esc = escape_drive_query_literal(folder_ids[0])
+        return "'$esc' in parents and trashed = false"
+    }
+    let q = "("
+    let i: u64 = 0
+    while i < folder_ids.len() {
+        if i > 0 {
+            q.push(" or ")
+        }
+        let esc = escape_drive_query_literal(folder_ids[i])
+        q.push("'$esc' in parents")
+        i += 1
+    }
+    q.push(") and trashed = false")
+    q
+}
+
+priv fn validate_drive_entry_name(name: str) -> () fails { FairSyncError } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+        fail FairSyncError.InvalidConfig { message: "Unsafe Google Drive entry name: '$name'" }
+    }
+}
+
+/// Scans only the subtree rooted at `root_folder_id` using batched BFS parent queries,
+/// guarding against cycles and failing explicitly on duplicate entry names at the same path.
+pub fn GoogleDriveBackend.scan(g: GoogleDriveBackend, filter: FilterRules, cancel: CancelFlag) -> Vec<FileEntry> needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let root_id = root_folder_id(g)
+    let queue: std.VecDeque<(str, str)> = std.VecDeque.with_capacity<(str, str)>(16)
+    queue.push_back((root_id.clone(), "".clone()))
+    let visited_folders: std.BTreeSet<str> = std.BTreeSet.new()
+    visited_folders.insert(root_id.clone())
+
+    let entries: Vec<FileEntry> = []
+    let new_path_map: Map<str, str> = Map.new()
+    let seen_paths: Map<str, str> = Map.new()
+
+    while !queue.is_empty() {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        // Keep the initial root wave isolated so the "root" alias maps unambiguously
+        // even when Drive returns the account's real root folder ID in `parents`.
+        let batch_ids: Vec<str> = []
+        let batch_prefixes: Map<str, str> = Map.new()
+        let first_wave = false
+        while batch_ids.len() < SCAN_PARENT_BATCH && !queue.is_empty() {
+            let item = queue.pop_front() ?? break
+            let fid = item.0.clone()
+            let fprefix = item.1.clone()
+            if fid == root_id && fprefix.is_empty() && batch_ids.is_empty() {
+                batch_ids.push(fid.clone())
+                batch_prefixes.insert(fid, fprefix)
+                first_wave = true
+                break
+            }
+            if first_wave {
+                break
+            }
+            batch_ids.push(fid.clone())
+            batch_prefixes.insert(fid, fprefix)
+        }
+        if batch_ids.is_empty() {
+            break
+        }
+        let q = build_parents_query(batch_ids)
+        let single_root_alias = batch_ids.len() == 1 && batch_ids[0] == root_id
+        let mut_page: Option<str> = .None
+        loop {
+            if cancel.is_cancelled() {
+                fail FairSyncError.Cancelled
+            }
+            let params: Vec<(str, str)> = [
+                ("q", q.clone()),
+                ("pageSize", "1000"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+                ("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime,sha256Checksum,parents)"),
+            ]
+            if mut_page is .Some(pt) {
+                params.push(("pageToken", pt.clone()))
+            }
+            let url = query_url("$DRIVE_API_BASE/files", params)
+            let resp = drive_get_authed(g, url)?
+            if resp.status < 200 || resp.status >= 300 {
+                fail error_from_response(resp)
+            }
+            let list: DriveFilesListResp = decode_json(body_text(resp))?
+            for item in move list.files {
+                if cancel.is_cancelled() {
+                    fail FairSyncError.Cancelled
+                }
+                if g.ignore_google_workspace_docs && item.mimeType != FOLDER_MIME && item.mimeType.starts_with(WORKSPACE_MIME_PREFIX) {
+                    continue
+                }
+                let prefix_opt: Option<str> = if single_root_alias {
+                    .Some("".clone())
+                } else if item.parents is .Some(ps) && !ps.is_empty() {
+                    let found: Option<str> = .None
+                    for pid in ps {
+                        if batch_prefixes.lookup_str(pid) is .Some(pfx) {
+                            found = .Some(pfx.clone())
+                            break
+                        }
+                    }
+                    found
+                } else {
+                    .None
+                }
+                let parent_prefix = match prefix_opt {
+                    .Some(pfx) => pfx,
+                    .None => continue,
+                }
+                validate_drive_entry_name(item.name)?
+                let rel_path = if parent_prefix.is_empty() {
+                    item.name.clone()
+                } else {
+                    "$parent_prefix/${item.name}"
+                }
+                if seen_paths.lookup_str(rel_path) is .Some(existing_id) {
+                    fail FairSyncError.RemoteApi {
+                        status: 409,
+                        message: "Duplicate Google Drive entry at '$rel_path' (ids: $existing_id, ${item.id}); rename or dedupe before syncing"
+                    }
+                }
+                seen_paths.insert(rel_path.clone(), item.id.clone())
+                let is_dir = item.mimeType == FOLDER_MIME
+                if !filter.is_included(rel_path, is_dir) {
+                    continue
+                }
+                let size = if item.size is .Some(s) {
+                    try { std.num.parse_u64(s.clone())? } catch { _ => 0 }
+                } else {
+                    0
+                }
+                let mtime_ns: i64 = if item.modifiedTime is .Some(t) {
+                    let ts = try { std.time.parse_rfc3339(t.clone())? } catch { _ => std.time.Timestamp { ns: 0 } }
+                    ts.ns
+                } else {
+                    0
+                }
+                new_path_map.insert(rel_path.clone(), item.id.clone())
+                entries.push(FileEntry {
+                    rel_path: rel_path.clone(),
+                    kind: if is_dir { EntryKind.Directory } else { EntryKind.File },
+                    size,
+                    mtime_ns,
+                    hash: item.sha256Checksum.clone(),
+                    remote_id: .Some(item.id.clone()),
+                })
+                if is_dir && !visited_folders.contains(item.id) {
+                    visited_folders.insert(item.id.clone())
+                    queue.push_back((item.id.clone(), rel_path))
+                }
+            }
+            if list.nextPageToken is .Some(next) {
+                if !next.is_empty() {
+                    mut_page = .Some(next.clone())
+                    continue
+                }
+            }
+            break
+        }
+    }
+    replace_path_map(g, new_path_map)
+    entries.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+    entries
+}
+
+pub fn GoogleDriveBackend.create_dir(g: GoogleDriveBackend, rel_path: str) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let dummy = "$rel_path/_"
+    let _ = ensure_parent_folder_id(g, dummy)?
+}
+
+pub fn GoogleDriveBackend.delete_file(g: GoogleDriveBackend, rel_path: str) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    g.delete_file_opts(rel_path, g.use_trash)?
+}
+
+pub fn GoogleDriveBackend.delete_file_opts(g: GoogleDriveBackend, rel_path: str, use_trash: bool) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let id_opt = g.lookup_id(rel_path.clone())
+    let id = match id_opt {
+        .Some(v) => v.clone(),
+        .None => return (),
+    }
+    if use_trash {
+        let url = query_url("$DRIVE_API_BASE/files/$id", [("supportsAllDrives", "true")])
+        let resp = drive_json_authed(g, http.Method.Patch, url, "{\"trashed\":true}")?
+        if (resp.status < 200 || resp.status >= 300) && resp.status != 404 {
+            fail error_from_response(resp)
+        }
+        forget_id(g, rel_path)
+        return ()
+    }
+    let url = query_url("$DRIVE_API_BASE/files/$id", [("supportsAllDrives", "true")])
+    let resp = drive_delete_authed(g, url)?
+    if (resp.status < 200 || resp.status >= 300) && resp.status != 404 {
+        fail error_from_response(resp)
+    }
+    forget_id(g, rel_path)
+}
+
+pub fn GoogleDriveBackend.delete_dir(g: GoogleDriveBackend, rel_path: str) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    g.delete_file_opts(rel_path, g.use_trash)?
+}
+
+pub fn GoogleDriveBackend.delete_dir_opts(g: GoogleDriveBackend, rel_path: str, use_trash: bool) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    g.delete_file_opts(rel_path, use_trash)?
+}
+
+/// Server-side rename/move on Google Drive using PATCH (no download/re-upload).
+pub fn GoogleDriveBackend.move_or_rename(
+    g: GoogleDriveBackend,
+    from_rel: str,
+    to_rel: str,
+) -> () needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    if has_parent_traversal(from_rel) || has_parent_traversal(to_rel) {
+        fail FairSyncError.InvalidConfig { message: "Refusing path traversal in Drive rename: $from_rel -> $to_rel" }
+    }
+    let id = match g.lookup_id(from_rel.clone()) {
+        .Some(v) => v.clone(),
+        .None => fail FairSyncError.InvalidConfig { message: "Unknown Drive path for rename: $from_rel" }
+    }
+    let new_parent_id = ensure_parent_folder_id(g, to_rel)?
+    let new_name = last_path_part(to_rel)
+    let meta_url = query_url("$DRIVE_API_BASE/files/$id", [("fields", "parents"), ("supportsAllDrives", "true")])
+    let meta_resp = drive_get_authed(g, meta_url)?
+    if meta_resp.status < 200 || meta_resp.status >= 300 {
+        fail error_from_response(meta_resp)
+    }
+    let cur: ParentsResp = decode_json(body_text(meta_resp))?
+    let params: Vec<(str, str)> = [("supportsAllDrives", "true"), ("fields", "id")]
+    let need_reparent = true
+    if cur.parents is .Some(ps) && !ps.is_empty() {
+        let remove_list = ""
+        for pid in ps {
+            if pid == new_parent_id {
+                need_reparent = false
+            } else {
+                if !remove_list.is_empty() { remove_list.push(",") }
+                remove_list.push(pid.clone())
+            }
+        }
+        if !remove_list.is_empty() {
+            params.push(("removeParents", remove_list))
+        }
+    }
+    if need_reparent {
+        params.push(("addParents", new_parent_id))
+    }
+    let patch_url = query_url("$DRIVE_API_BASE/files/$id", params)
+    let payload = "{\"name\":${json_quote(new_name)}}"
+    let resp = drive_json_authed(g, http.Method.Patch, patch_url, payload)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail error_from_response(resp)
+    }
+    forget_id(g, from_rel)
+    remember_id(g, to_rel, id)
+}
+
+pub fn GoogleDriveBackend.compute_hash(g: GoogleDriveBackend, rel_path: str, algo: HashAlgo) -> str needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    if algo == HashAlgo.Blake3 {
+        fail FairSyncError.InvalidConfig { message: "Google Drive natively provides SHA-256 and MD5 checksums only" }
+    }
+    let field = if algo == HashAlgo.Md5 { "md5Checksum" } else { "sha256Checksum" }
+    let id = match g.lookup_id(rel_path.clone()) {
+        .Some(v) => v.clone(),
+        .None => fail FairSyncError.InvalidConfig { message: "Unknown Drive path: $rel_path" }
+    }
+    let url = query_url("$DRIVE_API_BASE/files/$id", [("fields", field.clone()), ("supportsAllDrives", "true")])
+    let resp = drive_get_authed(g, url)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail error_from_response(resp)
+    }
+    let item: HashResp = decode_json(body_text(resp))?
+    let opt = if algo == HashAlgo.Md5 { item.md5Checksum } else { item.sha256Checksum }
+    match opt {
+        .Some(h) => h.clone(),
+        .None => fail FairSyncError.InvalidConfig { message: "No $field on Drive file $rel_path" }
+    }
+}
+
+priv fn read_body_limited(move body: http.BodyHandle, limit: u64) -> str needs { http.Client } {
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    let done = false
+    while !done {
+        let res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            .Ok(http.Client.read_body(mut body, 8192)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0 && buf.len() < limit {
+                    let room = limit - buf.len()
+                    let take = if chunk.data.len() > room { room } else { chunk.data.len() }
+                    buf.push_bytes(chunk.data.view_of()[0..take])
+                }
+                if chunk.done {
+                    done = true
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    let close_ok: Result<(), http.ClientError> = try {
+        .Ok(http.Client.close_body(move body)?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = close_ok
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+priv fn download_body(
+    move body: http.BodyHandle,
+    tmp_path: str,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            let close_res: Result<(), http.ClientError> = try { .Ok(http.Client.close_body(move body)?) } catch { e => .Err(e) }
+            let _ = close_res
+            fail io_error(e)
+        },
+    }
+    let failure: Option<FairSyncError> = .None
+    let counted: u64 = 0
+    let done = false
+    while !done {
+        if cancel.is_cancelled() {
+            failure = .Some(FairSyncError.Cancelled)
+            break
+        }
+        let res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            .Ok(http.Client.read_body(mut body, 65536)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0 {
+                    let bw_res: Result<(), FairSyncError> = try {
+                        .Ok(bw.acquire(chunk.data.len(), cancel)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if bw_res is .Err(e) {
+                        failure = .Some(e)
+                        break
+                    }
+                    try {
+                        std.sys.Fs.write_all(fd, chunk.data.view_of())?
+                    } catch {
+                        e => {
+                            failure = .Some(io_error(e))
+                            break
+                        }
+                    }
+                    if count_bytes {
+                        SyncMetrics.add_bytes(metrics, chunk.data.len())
+                        counted += chunk.data.len()
+                    }
+                }
+                if chunk.done {
+                    done = true
+                }
+            }
+            .Err(e) => {
+                failure = .Some(http_error(e))
+                break
+            }
+        }
+    }
+    if failure is .None && fsync_on_write {
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => failure = .Some(io_error(e))
+        }
+    }
+    try {
+        http.Client.close_body(move body)?
+    } catch {
+        e => {
+            if failure is .None {
+                failure = .Some(http_error(e))
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failure {
+        .Some(e) => {
+            if count_bytes && counted > 0 {
+                SyncMetrics.sub_bytes(metrics, counted)
+            }
+            fail e
+        }
+        .None => (),
+    }
+}
+
+pub fn GoogleDriveBackend.copy_to_local(
+    g: GoogleDriveBackend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    g.copy_to_local_full(rel_path, dest_abs, mtime_ns, cancel, metrics, count_bytes, false, bw)?
+}
+
+pub fn GoogleDriveBackend.copy_to_local_opts(
+    g: GoogleDriveBackend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    g.copy_to_local_full(rel_path, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, bw)?
+}
+
+pub fn GoogleDriveBackend.copy_to_local_full(
+    g: GoogleDriveBackend,
+    rel_path: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let id = match g.lookup_id(rel_path.clone()) {
+        .Some(v) => v.clone(),
+        .None => fail FairSyncError.InvalidConfig { message: "Unknown Drive path: $rel_path" }
+    }
+    let flavor = std.path.host_flavor()
+    let parent = try { std.path.parent_in(flavor, dest_abs)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(e) }
+    }
+    let url = query_url("$DRIVE_API_BASE/files/$id", [("alt", "media"), ("supportsAllDrives", "true")])
+    let token = ensure_fresh_token(g)?
+    let req = bearer_request(http.ClientRequest.get(url.clone()), token.clone())?
+    let opened = try { http.Client.open(req)? } catch { e => fail http_error(e) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    if status == 401 && try_refresh_after_401(g, token) {
+        let _ = read_body_limited(move body, 4096)
+        let fresh = bearer(g)
+        let req2 = bearer_request(http.ClientRequest.get(url), fresh)?
+        let opened2 = try { http.Client.open(req2)? } catch { e => fail http_error(e) }
+        let (st2, h2, b2) = http.OpenedResponse.into_parts(move opened2)
+        status = st2
+        headers = h2
+        body = move b2
+    }
+    if status < 200 || status >= 300 {
+        let body_txt = read_body_limited(move body, 65536)
+        let retry = parse_retry_after(headers.get("retry-after"))
+        fail map_api_error(status, body_txt, retry)
+    }
+    let tmp_path = make_temp_path(dest_abs)
+    let dl = try {
+        download_body(move body, tmp_path, cancel, metrics, count_bytes, fsync_on_write, bw)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            fail e
+        }
+    }
+    let _ = dl
+    if mtime_ns > 0 {
+        let ts = std.time.Timestamp { ns: mtime_ns }
+        try {
+            std.sys.Fs.set_times_nofollow(tmp_path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+        } catch {
+            _ => ()
+        }
+    }
+    try { std.sys.Fs.rename(tmp_path, dest_abs)? } catch {
+        e => {
+            remove_quiet(tmp_path)
+            fail io_error(e)
+        }
+    }
+    if fsync_on_write && !parent.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        } catch {
+            _ => ()
+        }
+    }
+}
+
+priv fn bytes_contains_slice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn build_multipart_body(metadata_json: str, data: [u8], boundary: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(metadata_json.len() + data.len() + boundary.len() * 4 + 256)
+    body.push_bytes(std.bytes.of_str("--"))
+    body.push_bytes(std.bytes.of_str(boundary))
+    body.push_bytes(std.bytes.of_str("\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"))
+    body.push_bytes(std.bytes.of_str(metadata_json))
+    body.push_bytes(std.bytes.of_str("\r\n--"))
+    body.push_bytes(std.bytes.of_str(boundary))
+    body.push_bytes(std.bytes.of_str("\r\nContent-Type: application/octet-stream\r\n\r\n"))
+    body.push_bytes(data)
+    body.push_bytes(std.bytes.of_str("\r\n--"))
+    body.push_bytes(std.bytes.of_str(boundary))
+    body.push_bytes(std.bytes.of_str("--\r\n"))
+    body.into_vec()
+}
+
+priv fn query_resumable_offset(
+    g: GoogleDriveBackend,
+    session_uri: str,
+    total_size: u64,
+) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, http.Client } fails { FairSyncError } {
+    let token = ensure_fresh_token(g)?
+    let req = bearer_request(http.ClientRequest.put(session_uri.clone()), token.clone())?
+    let req2 = with_header_mapped(req, "Content-Range", "bytes */$total_size")?
+    let resp = execute_req(req2)?
+    if resp.status == 401 && try_refresh_after_401(g, token) {
+        let fresh = bearer(g)
+        let r1 = bearer_request(http.ClientRequest.put(session_uri), fresh)?
+        let r2 = with_header_mapped(r1, "Content-Range", "bytes */$total_size")?
+        resp = execute_req(r2)?
+    }
+    if resp.status == 308 {
+        if resp.header("range") is .Some(rng) {
+            if parse_range_last_byte(rng) is .Some(last) {
+                return .Some(last + 1)
+            }
+        }
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn sleep_retry_ms(ms: u64, cancel: CancelFlag) -> () needs { std.sys.Clock } fails { FairSyncError } {
+    let remaining = ms
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let step = if remaining > 50 { 50 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+}
+
+pub fn GoogleDriveBackend.copy_from_local(
+    g: GoogleDriveBackend,
+    src_abs: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    g.copy_from_local_full(src_abs, rel_path, mtime_ns, cancel, metrics, count_bytes, bw)?
+}
+
+pub fn GoogleDriveBackend.copy_from_local_full(
+    g: GoogleDriveBackend,
+    src_abs: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } fails { FairSyncError } {
+    let meta = try { std.sys.Fs.lstat(src_abs)? } catch { e => fail io_error(e) }
+    if meta.kind is .Symlink {
+        fail FairSyncError.InvalidConfig { message: "Refusing to upload symlink source: $src_abs" }
+    }
+    let total_size = meta.len
+    let existing_id = g.lookup_id(rel_path.clone())
+    let parent_id = ensure_parent_folder_id(g, rel_path)?
+    let file_name = last_path_part(rel_path)
+
+    let mtime_field = if mtime_ns > 0 {
+        let dt = std.time.utc(std.time.Timestamp { ns: mtime_ns })
+        let iso = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%SZ")
+        ",\"modifiedTime\":${json_quote(iso)}"
+    } else {
+        ""
+    }
+    let metadata_json = if existing_id is .Some(_) {
+        "{\"name\":${json_quote(file_name)}$mtime_field}"
+    } else {
+        "{\"name\":${json_quote(file_name)},\"parents\":[${json_quote(parent_id)}]$mtime_field}"
+    }
+
+    // Small files use atomic single-request multipart/related upload (metadata + content
+    // together) so no untitled orphan file can ever be created on partial failure.
+    // Falls through to resumable upload if the payload happens to contain the boundary.
+    if total_size <= RESUMABLE_THRESHOLD_BYTES && total_size > 0 {
+        let data = try { std.sys.Fs.read(src_abs)? } catch { e => fail io_error(e) }
+        if !bytes_contains_slice(data, std.bytes.of_str(MULTIPART_BOUNDARY)) {
+            let (method, base_url) = match existing_id {
+                .Some(id) => (http.Method.Patch, "$DRIVE_UPLOAD_BASE/files/$id"),
+                .None => (http.Method.Post, "$DRIVE_UPLOAD_BASE/files"),
+            }
+            let url = query_url(base_url, [("uploadType", "multipart"), ("supportsAllDrives", "true"), ("fields", "id")])
+            let mp_body = build_multipart_body(metadata_json, data, MULTIPART_BOUNDARY)
+            let ct = "multipart/related; boundary=$MULTIPART_BOUNDARY"
+            bw.acquire(total_size, cancel)?
+            let token = ensure_fresh_token(g)?
+            let req = bearer_request(http.ClientRequest.new(method, url.clone()), token.clone())?
+            let req2 = with_header_mapped(req, "Content-Type", ct.clone())?
+            let resp = execute_req(req2.with_bytes_body(mp_body.clone()))?
+            if resp.status == 401 && try_refresh_after_401(g, token) {
+                let fresh = bearer(g)
+                let r1 = bearer_request(http.ClientRequest.new(method, url), fresh)?
+                let r2 = with_header_mapped(r1, "Content-Type", ct)?
+                resp = execute_req(r2.with_bytes_body(move mp_body))?
+            }
+            if resp.status < 200 || resp.status >= 300 {
+                fail error_from_response(resp)
+            }
+            let created: IdResp = decode_json(body_text(resp))?
+            if count_bytes {
+                SyncMetrics.add_bytes(metrics, total_size)
+            }
+            remember_id(g, rel_path, created.id)
+            return ()
+        }
+    }
+
+    let (init_method, init_url) = match existing_id {
+        .Some(id) => (http.Method.Patch, "$DRIVE_UPLOAD_BASE/files/$id"),
+        .None => (http.Method.Post, "$DRIVE_UPLOAD_BASE/files"),
+    }
+    let url = query_url(init_url, [("uploadType", "resumable"), ("supportsAllDrives", "true")])
+    let token = ensure_fresh_token(g)?
+    let req = bearer_request(http.ClientRequest.new(init_method, url.clone()), token.clone())?
+    let req2 = with_header_mapped(req, "X-Upload-Content-Length", "${total_size}")?
+    let req3 = with_header_mapped(req2, "Content-Type", "application/json")?
+    let init_resp = execute_req(req3.with_json_body(metadata_json.clone()))?
+    if init_resp.status == 401 && try_refresh_after_401(g, token) {
+        let fresh = bearer(g)
+        let r1 = bearer_request(http.ClientRequest.new(init_method, url), fresh)?
+        let r2 = with_header_mapped(r1, "X-Upload-Content-Length", "${total_size}")?
+        let r3 = with_header_mapped(r2, "Content-Type", "application/json")?
+        init_resp = execute_req(r3.with_json_body(metadata_json))?
+    }
+    if init_resp.status < 200 || init_resp.status >= 300 {
+        fail error_from_response(init_resp)
+    }
+    let session_uri = match init_resp.header("location") {
+        .Some(v) => v.clone(),
+        .None => fail FairSyncError.RemoteApi { status: 500, message: "Missing resumable upload Location header" }
+    }
+
+    if total_size == 0 {
+        let tok0 = ensure_fresh_token(g)?
+        let up_req = bearer_request(http.ClientRequest.put(session_uri.clone()), tok0.clone())?
+        let up_req2 = with_header_mapped(up_req, "Content-Range", "bytes */0")?
+        let resp = execute_req(up_req2)?
+        if resp.status == 401 && try_refresh_after_401(g, tok0) {
+            let fresh = bearer(g)
+            let r1 = bearer_request(http.ClientRequest.put(session_uri), fresh)?
+            let r2 = with_header_mapped(r1, "Content-Range", "bytes */0")?
+            resp = execute_req(r2)?
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            fail error_from_response(resp)
+        }
+        let created: IdResp = decode_json(body_text(resp))?
+        remember_id(g, rel_path, created.id)
+        return ()
+    }
+
+    let fd = try { std.sys.Fs.open(src_abs, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(UPLOAD_CHUNK_BYTES)
+    let offset: u64 = 0
+    let counted_total: u64 = 0
+    while offset < total_size {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        buf.clear()
+        let chunk_base = offset
+        while buf.len() < UPLOAD_CHUNK_BYTES {
+            let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { e => fail io_error(e) }
+            if n == 0 {
+                break
+            }
+            if buf.len() >= UPLOAD_CHUNK_BYTES {
+                break
+            }
+        }
+        if buf.len() == 0 {
+            break
+        }
+        let chunk_end = chunk_base + buf.len()
+        let chunk_bytes = buf.view_of()
+        let attempt: u32 = 0
+        let refreshed_this_chunk = false
+        let chunk_finished = false
+        while offset < chunk_end {
+            if cancel.is_cancelled() {
+                fail FairSyncError.Cancelled
+            }
+            let send_len = chunk_end - offset
+            let slice_start = offset - chunk_base
+            bw.acquire(send_len, cancel)?
+            let payload = std.bytes.Bytes.with_capacity(send_len)
+            payload.push_bytes(chunk_bytes[slice_start..slice_start + send_len])
+            let range = "bytes $offset-${chunk_end - 1}/$total_size"
+            let tok = ensure_fresh_token(g)?
+            let req_res: Result<http.ClientResponse, FairSyncError> = try {
+                let r1 = bearer_request(http.ClientRequest.put(session_uri.clone()), tok.clone())?
+                let r2 = with_header_mapped(r1, "Content-Range", range)?
+                let r3 = with_header_mapped(r2, "Content-Type", "application/octet-stream")?
+                .Ok(execute_req(r3.with_bytes_body(payload.into_vec()))?)
+            } catch {
+                e => .Err(e)
+            }
+            match req_res {
+                .Err(err) => {
+                    if err.is_retryable() && attempt < MAX_CHUNK_RETRIES {
+                        attempt += 1
+                        let backoff_ms = 250u64.saturating_mul(1u64 << attempt)
+                        sleep_retry_ms(backoff_ms, cancel)?
+                        continue
+                    }
+                    if count_bytes && counted_total > 0 {
+                        SyncMetrics.sub_bytes(metrics, counted_total)
+                    }
+                    fail err
+                }
+                .Ok(resp) => {
+                    if resp.status == 401 && !refreshed_this_chunk && try_refresh_after_401(g, tok) {
+                        refreshed_this_chunk = true
+                        continue
+                    }
+                    if resp.status == 308 {
+                        let new_offset: u64 = if resp.header("range") is .Some(rng) {
+                            match parse_range_last_byte(rng) {
+                                .Some(last) => last + 1,
+                                .None => offset,
+                            }
+                        } else {
+                            let probed = query_resumable_offset(g, session_uri.clone(), total_size)?
+                            probed ?? offset
+                        }
+                        if new_offset > offset {
+                            let acked = new_offset - offset
+                            if count_bytes {
+                                SyncMetrics.add_bytes(metrics, acked)
+                                counted_total += acked
+                            }
+                            offset = new_offset
+                            attempt = 0
+                            continue
+                        }
+                        if attempt < MAX_CHUNK_RETRIES {
+                            attempt += 1
+                            sleep_retry_ms(250u64.saturating_mul(1u64 << attempt), cancel)?
+                            continue
+                        }
+                        if count_bytes && counted_total > 0 {
+                            SyncMetrics.sub_bytes(metrics, counted_total)
+                        }
+                        fail FairSyncError.RemoteApi { status: 308, message: "Resumable upload made no progress at offset $offset" }
+                    }
+                    if resp.status >= 200 && resp.status < 300 {
+                        if count_bytes {
+                            SyncMetrics.add_bytes(metrics, send_len)
+                            counted_total += send_len
+                        }
+                        let created: IdResp = decode_json(body_text(resp))?
+                        remember_id(g, rel_path, created.id)
+                        offset = chunk_end
+                        chunk_finished = true
+                        break
+                    }
+                    let api_err = error_from_response(resp)
+                    if api_err is .RateLimited { .. } {
+                        SyncMetrics.add_rate_limit(metrics, 1)
+                    }
+                    if api_err.is_retryable() && attempt < MAX_CHUNK_RETRIES {
+                        attempt += 1
+                        let backoff_ms = if api_err is .RateLimited { retry_after_secs: Option.Some(secs), .. } {
+                            secs.saturating_mul(1000)
+                        } else {
+                            250u64.saturating_mul(1u64 << attempt)
+                        }
+                        sleep_retry_ms(backoff_ms, cancel)?
+                        continue
+                    }
+                    if count_bytes && counted_total > 0 {
+                        SyncMetrics.sub_bytes(metrics, counted_total)
+                    }
+                    fail api_err
+                }
+            }
+        }
+        if chunk_finished {
+            break
+        }
+    }
+}
+
+priv fn last_path_part(p: str) -> str {
+    let n = p.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            if i + 1 < n {
+                return p[i + 1..].clone()
+            }
+            return p.clone()
+        }
+    }
+    p.clone()
+}
+
+test "drive path name extraction" {
+    assert last_path_part("a/b/c.txt") == "c.txt"
+    assert last_path_part("file.txt") == "file.txt"
+}
+
+test "gdrive scan builds paths and metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let body = r#"{"files":[
+          {"id":"f1","name":"a.txt","mimeType":"text/plain","size":"5","modifiedTime":"2024-01-02T03:04:05Z","sha256Checksum":"abc","parents":["root"]},
+          {"id":"d1","name":"sub","mimeType":"application/vnd.google-apps.folder","parents":["root"]},
+          {"id":"f2","name":"b.txt","mimeType":"text/plain","size":"3","modifiedTime":"2024-01-02T03:04:05Z","parents":["d1"]},
+          {"id":"w1","name":"Doc","mimeType":"application/vnd.google-apps.document","parents":["root"]}
+        ]}"#
+        // First wave returns root children; second wave returns d1's children via parent scoping.
+        let root_children = r#"{"files":[
+          {"id":"f1","name":"a.txt","mimeType":"text/plain","size":"5","modifiedTime":"2024-01-02T03:04:05Z","sha256Checksum":"abc","parents":["root"]},
+          {"id":"d1","name":"sub","mimeType":"application/vnd.google-apps.folder","parents":["root"]},
+          {"id":"w1","name":"Doc","mimeType":"application/vnd.google-apps.document","parents":["root"]}
+        ]}"#
+        let _ = body
+        let sub_children = r#"{"files":[
+          {"id":"f2","name":"b.txt","mimeType":"text/plain","size":"3","modifiedTime":"2024-01-02T03:04:05Z","parents":["d1"]}
+        ]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, root_children)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = sub_children
+        let entries = backend.scan(FilterRules.default(), cancel)?
+        assert entries.len() == 2
+        let names = ""
+        for e in entries {
+            names.push(e.rel_path.clone())
+            names.push(",")
+        }
+        assert names == "a.txt,sub,"
+        assert backend.lookup_id("a.txt") == .Some("f1")
+        let first = entries[0]
+        assert first.remote_id == .Some("f1")
+        assert first.hash == .Some("abc")
+        assert first.mtime_ns > 0
+        // Verify queries are scoped to parent folder IDs rather than full-drive listing.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url.contains("in+parents") || reqs[0].url.contains("in%20parents")
+        assert reqs[1].url.contains("d1")
+    }
+}
+
+test "gdrive scan rejects duplicate names in same folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dup = r#"{"files":[
+          {"id":"f1","name":"dup.txt","mimeType":"text/plain","size":"5","parents":["root"]},
+          {"id":"f2","name":"dup.txt","mimeType":"text/plain","size":"9","parents":["root"]}
+        ]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, dup)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let failed = try {
+            let _ = backend.scan(FilterRules.default(), cancel)?
+            false
+        } catch {
+            FairSyncError.RemoteApi { status, message } => status == 409 && message.contains("Duplicate")
+            _ => false
+        }
+        assert failed
+    }
+}
+
+test "gdrive compute hash and delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let list = r#"{"files":[{"id":"f1","name":"a.txt","mimeType":"text/plain","parents":["root"]}]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, list)
+        http.ClientStubCtrl.on_get("/drive/v3/files/f1", 200, r#"{"sha256Checksum":"deadbeef"}"#)
+        http.ClientStubCtrl.on_delete("/drive/v3/files/f1", 204, "")
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = backend.scan(FilterRules.default(), cancel)?
+        let h = backend.compute_hash("a.txt", HashAlgo.Sha256)?
+        assert h == "deadbeef"
+        backend.delete_file("a.txt")?
+        assert backend.lookup_id("a.txt") is .None
+    }
+}
+
+test "gdrive download to local file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let list = r#"{"files":[{"id":"f1","name":"a.txt","mimeType":"text/plain","parents":["root"]}]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, list)
+        http.ClientStubCtrl.on_get("/drive/v3/files/f1", 200, "hello")
+        std.sys.Fs.make_dir_all("/dst")?
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = backend.scan(FilterRules.default(), cancel)?
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        backend.copy_to_local("a.txt", "/dst/a.txt", 0, cancel, metrics, true)?
+        assert std.sys.Fs.read_text("/dst/a.txt")? == "hello"
+        assert metrics.snapshot().bytes_transferred == 5
+    }
+}
+
+test "gdrive small upload uses atomic multipart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/upload/drive/v3/files", 200, r#"{"id":"new1"}"#)
+        std.sys.Fs.make_dir_all("/local")?
+        std.sys.Fs.write("/local/a.txt", std.bytes.of_str("abc"))?
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        backend.copy_from_local("/local/a.txt", "a.txt", 0, cancel, metrics, true)?
+        assert backend.lookup_id("a.txt") == .Some("new1")
+        assert metrics.snapshot().bytes_transferred == 3
+        // Single atomic multipart POST (no separate PATCH that could leave an untitled orphan).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url.contains("uploadType=multipart")
+    }
+}
+
+test "gdrive range parser and userRateLimitExceeded" {
+    assert parse_range_last_byte("bytes=0-1023") == .Some(1023)
+    assert parse_range_last_byte("bytes=0-0/4096") == .Some(0)
+    assert parse_range_last_byte("bytes 0-511/1024") == .Some(511)
+    assert parse_range_last_byte("invalid") is .None
+    let e = map_api_error(403, r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#, .Some(5))
+    assert e is .RateLimited { retry_after_secs: .Some(5), .. }
+}
+
+test "gdrive proactive token refresh updates bearer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"refreshed","refresh_token":"ref2","expires_in":3600}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, r#"{"files":[]}"#)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "expired_tok",
+            ignore_google_workspace_docs: true,
+            refresh_token: .Some("oldref"),
+            expires_at_unix: 10,
+            oauth_creds: .Some(OAuthAppCredentials { client_id: "cid", client_secret: "sec" }),
+            token_store_path: .Some("/gdrive_default.json"),
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let entries = backend.scan(FilterRules.default(), cancel)?
+        assert entries.is_empty()
+        assert bearer(backend) == "refreshed"
+        let saved = token_store_load_at("/gdrive_default.json")?
+        assert saved is .Some(t) && t.access_token == "refreshed"
+    }
+}
+
+test "gdrive reactive 401 refresh retries request with new bearer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/drive/v3/files", 401, r#"{"error":{"message":"Invalid Credentials"}}"#)
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"fresh_after_401","expires_in":3600}"#)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "stale_tok",
+            ignore_google_workspace_docs: true,
+            refresh_token: .Some("ref_tok"),
+            expires_at_unix: 999999,
+            oauth_creds: .Some(OAuthAppCredentials { client_id: "cid", client_secret: "sec" }),
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = try {
+            let _ = backend.scan(FilterRules.default(), cancel)?
+            ()
+        } catch {
+            _ => ()
+        }
+        assert bearer(backend) == "fresh_after_401"
+        let reqs = http.ClientStubCtrl.requests()
+        // Initial GET (401) -> POST /token -> retried GET with new token.
+        assert reqs.len() == 3
+        assert reqs[1].url.contains("/token")
+        assert reqs[2].headers.get("authorization") == .Some("Bearer fresh_after_401")
+    }
+}
+
+test "gdrive resumable fallback uses Location and completes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let hdrs = http.ClientHeaders.new()
+        hdrs.set("location", "https://upload.example/session/123")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+            200u16,
+            move hdrs,
+            std.bytes.of_str(""),
+        ))
+        http.ClientStubCtrl.on_put("/session/123", 200, r#"{"id":"res1"}"#)
+        std.sys.Fs.make_dir_all("/local")?
+        // Embed the multipart boundary to force fallback onto the resumable upload path.
+        std.sys.Fs.write("/local/b.bin", std.bytes.of_str("pre-$MULTIPART_BOUNDARY-post"))?
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        backend.copy_from_local("/local/b.bin", "b.bin", 0, cancel, metrics, true)?
+        assert backend.lookup_id("b.bin") == .Some("res1")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url.contains("uploadType=resumable")
+        assert reqs[1].headers.get("authorization") == .Some("Bearer tok")
+        assert reqs[1].headers.get("content-range") is .Some(_)
+    }
+}
+
+test "gdrive rejects unsafe entry names" {
+    let bad1 = try { validate_drive_entry_name("../escape")?; false } catch { FairSyncError.InvalidConfig { .. } => true, _ => false }
+    let bad2 = try { validate_drive_entry_name("a/b")?; false } catch { FairSyncError.InvalidConfig { .. } => true, _ => false }
+    let bad3 = try { validate_drive_entry_name("..")?; false } catch { FairSyncError.InvalidConfig { .. } => true, _ => false }
+    assert bad1 && bad2 && bad3
+    validate_drive_entry_name("report 2026.pdf")?
+}
+
+test "gdrive trash mode sends PATCH instead of DELETE" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let list = r#"{"files":[{"id":"f1","name":"a.txt","mimeType":"text/plain","parents":["root"]}]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, list)
+        http.ClientStubCtrl.on_patch("/drive/v3/files/f1", 200, r#"{"id":"f1","trashed":true}"#)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+            use_trash: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = backend.scan(FilterRules.default(), cancel)?
+        backend.delete_file("a.txt")?
+        assert backend.lookup_id("a.txt") is .None
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[1].method == http.Method.Patch
+    }
+}
+
+test "gdrive md5 checksum and server-side rename" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let list = r#"{"files":[{"id":"f1","name":"old.txt","mimeType":"text/plain","parents":["root"]}]}"#
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, list)
+        http.ClientStubCtrl.on_get("/drive/v3/files/f1", 200, r#"{"md5Checksum":"0cc175b9c0f1b6a831c399e269772661","parents":["root"]}"#)
+        http.ClientStubCtrl.on_patch("/drive/v3/files/f1", 200, r#"{"id":"f1"}"#)
+        let backend = GoogleDriveBackend.new(GoogleDriveConfig {
+            account_id: "default",
+            root_folder_id: "root",
+            access_token: "tok",
+            ignore_google_workspace_docs: true,
+        }, .None)
+        defer GoogleDriveBackend.release(move backend)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let _ = backend.scan(FilterRules.default(), cancel)?
+        let md5 = backend.compute_hash("old.txt", HashAlgo.Md5)?
+        assert md5 == "0cc175b9c0f1b6a831c399e269772661"
+        backend.move_or_rename("old.txt", "renamed.txt")?
+        assert backend.lookup_id("old.txt") is .None
+        assert backend.lookup_id("renamed.txt") == .Some("f1")
+    }
+}
+
+test "oauth refresh token flow" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"newtok","refresh_token":"newref","expires_in":3600}"#)
+        let creds = OAuthAppCredentials { client_id: "cid", client_secret: "sec" }
+        let existing = StoredDriveToken { access_token: "old", refresh_token: .Some("oldref"), expires_at_unix: 0 }
+        let fresh = refresh_google_drive_flow(creds, existing)?
+        assert fresh.access_token == "newtok"
+        assert fresh.refresh_token == .Some("newref")
+        assert fresh.expires_at_unix == 3600
+    }
+}

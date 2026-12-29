@@ -1,0 +1,1179 @@
+namespace fairsync.core
+
+pub const TEMP_SUFFIX: str = ".fairsync_tmp"
+const COPY_CHUNK: u64 = 1024 * 1024
+const COPY_RANGE_CHUNK: u64 = 4 * 1024 * 1024
+const DELTA_MIN_BYTES: u64 = 4 * 1024 * 1024
+const DELTA_BLOCK_BYTES: u64 = 1024 * 1024
+
+pub shareable extern service CopyRangeSys {
+    @target(os: "linux")
+    fn copy_file_range(
+        fd_in: i32,
+        off_in: Option<std.ffi.Ptr<i64>>,
+        fd_out: i32,
+        off_out: Option<std.ffi.Ptr<i64>>,
+        len: u64,
+        flags: u32,
+    ) -> i64 fails { std.os.Errno } = "copy_file_range";
+}
+
+
+/// Local filesystem backend state.
+pub struct LocalBackend {
+    root: str
+    display_name: str
+    state_db: Option<StateDb>
+}
+
+pub fn LocalBackend.new(root: str, move state_db: Option<StateDb>) -> LocalBackend {
+    let disp = ""
+    disp.push("local:")
+    disp.push(root)
+    LocalBackend { root: root.clone(), display_name: disp, state_db }
+}
+
+pub fn LocalBackend.share(l: LocalBackend) -> LocalBackend {
+    let db: Option<StateDb> = match l.state_db {
+        Option.Some(d) => .Some(d.share()),
+        Option.None => .None,
+    }
+    LocalBackend { root: l.root.clone(), display_name: l.display_name.clone(), state_db: db }
+}
+
+pub fn LocalBackend.release(move l: LocalBackend) needs { std.sys.Fs } {
+    match move l.state_db {
+        Option.Some(d) => d.close(),
+        Option.None => (),
+    }
+}
+
+pub fn LocalBackend.name(l: LocalBackend) -> str {
+    l.display_name.clone()
+}
+
+pub fn LocalBackend.root(l: LocalBackend) -> str {
+    l.root.clone()
+}
+
+/// Resolve a `/`-separated relative path under the local root.
+pub fn LocalBackend.resolve_rel(l: LocalBackend, rel_path: str) -> str {
+    resolve_under(l.root, rel_path)
+}
+
+pub fn has_parent_traversal(rel_path: str) -> bool {
+    for part in rel_path.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_under(root: str, rel_path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let out = root.clone()
+    for part in rel_path.split("/") {
+        if !part.is_empty() && part != "." {
+            out = std.path.join_in(flavor, out, part.clone())
+        }
+    }
+    out
+}
+
+/// Lexically normalizes a path by resolving `.` and `..` segments without touching the FS.
+pub fn normalize_lexical(path: str) -> str {
+    let is_abs = path.starts_with("/")
+    let stack: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() {
+                let _ = try { stack.pop()? } catch { std.NotFound { .. } => "" }
+            } else if !is_abs {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(part.clone())
+    }
+    let out = if is_abs { "/".clone() } else { "".clone() }
+    let i: u64 = 0
+    while i < stack.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(stack[i].clone())
+        i += 1
+    }
+    if out.is_empty() { ".".clone() } else { out }
+}
+
+/// Resolves symlinks on the longest existing prefix of `path` and joins the tail.
+pub fn canonicalize_best_effort(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    let p = if trimmed.is_empty() { ".".clone() } else { trimmed.clone() }
+    let direct: Option<str> = try { .Some(std.sys.Fs.resolve(p.clone())?) } catch { _ => .None }
+    if direct is .Some(resolved) {
+        return normalize_lexical(resolved)
+    }
+    let flavor = std.path.host_flavor()
+    let cur = p.clone()
+    let tail: Vec<str> = []
+    loop {
+        let name = try { std.path.file_name_in(flavor, cur.clone())? } catch { _ => "" }
+        let parent = try { std.path.parent_in(flavor, cur.clone())? } catch { _ => "" }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        if !name.is_empty() && name != "." {
+            tail.push(name)
+        }
+        cur = parent.clone()
+        let resolved_parent: Option<str> = try { .Some(std.sys.Fs.resolve(cur.clone())?) } catch { _ => .None }
+        if resolved_parent is .Some(rp) {
+            let out = rp.clone()
+            let i = tail.len()
+            while i > 0 {
+                i -= 1
+                out = std.path.join_in(flavor, out, tail[i].clone())
+            }
+            return normalize_lexical(out)
+        }
+    }
+    normalize_lexical(p)
+}
+
+pub fn paths_overlap(a: str, b: str) -> bool {
+    let na = normalize_lexical(a)
+    let nb = normalize_lexical(b)
+    if na == nb {
+        return true
+    }
+    is_path_prefix(na, nb) || is_path_prefix(nb, na)
+}
+
+priv fn is_path_prefix(parent: str, child: str) -> bool {
+    if parent == "/" {
+        return child.starts_with("/")
+    }
+    if child.len() <= parent.len() {
+        return false
+    }
+    child.starts_with(parent) && child.byte(parent.len()) == '/'
+}
+
+/// Rejects local root pairs where left and right are equal or nested inside one another.
+pub fn check_overlapping_roots(left_root: str, right_root: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let l = canonicalize_best_effort(left_root)
+    let r = canonicalize_best_effort(right_root)
+    if paths_overlap(l, r) {
+        fail FairSyncError.InvalidConfig {
+            message: "Refusing to sync overlapping paths: '$left_root' (resolved '$l') and '$right_root' (resolved '$r')"
+        }
+    }
+}
+
+/// Exclusive non-blocking OS flock guard preventing concurrent bisync runs per pair_id.
+/// Intentionally does not unlink the lock file on release so concurrent waiters share one inode.
+pub struct PairLock {
+    fd: std.os.Fd
+    pub path: str
+}
+
+pub fn PairLock.acquire(lock_dir: str, pair_id: str) -> PairLock needs { std.sys.Fs } fails { FairSyncError } {
+    if !lock_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(lock_dir)? } catch { e => fail io_error(e) }
+    }
+    let safe = sanitize_lock_name(pair_id)
+    let name = "fairsync_$safe.lock"
+    let lock_path = if lock_dir.is_empty() { name } else { std.path.join_in(std.path.host_flavor(), lock_dir, name) }
+    let fd = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)? } catch { e => fail io_error(e) }
+    let locked: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?)
+    } catch {
+        e => .Err(e)
+    }
+    match locked {
+        .Ok(()) => {
+            let pid_text = ""
+            pid_text.push_u64(std.os.current_pid().to_u64())
+            pid_text.push("\n")
+            try { std.sys.Fs.truncate(fd, 0)? } catch { _ => () }
+            try { std.sys.Fs.write_all(fd, pid_text)? } catch { _ => () }
+            PairLock { fd, path: lock_path }
+        }
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail FairSyncError.InvalidConfig {
+                message: "Another sync process already holds the lock for pair '$pair_id' ($lock_path)"
+            }
+        }
+    }
+}
+
+pub fn PairLock.release(move lock: PairLock) needs { std.sys.Fs } {
+    try { std.sys.Fs.lock(lock.fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+    std.sys.Fs.close_quiet(move lock.fd)
+}
+
+priv fn sanitize_lock_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if out.is_empty() { "default".clone() } else { out }
+}
+
+/// Scans all entries under the local root matching filter, sorted by rel_path.
+pub fn scan_local(
+    l: LocalBackend,
+    filter: FilterRules,
+    cancel: CancelFlag,
+) -> Vec<FileEntry> needs { std.sys.Fs } fails { FairSyncError } {
+    scan_local_opts(l, filter, cancel, true)?
+}
+
+pub fn scan_local_opts(
+    l: LocalBackend,
+    filter: FilterRules,
+    cancel: CancelFlag,
+    skip_symlinks: bool,
+) -> Vec<FileEntry> needs { std.sys.Fs } fails { FairSyncError } {
+    let out: Vec<FileEntry> = []
+    if !(try { std.sys.Fs.exists(l.root)? } catch { e => fail io_error(e) }) {
+        return out
+    }
+    scan_dir_recursive(l, filter, cancel, skip_symlinks, l.root, "", mut out)?
+    out.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+    out
+}
+
+priv fn scan_dir_recursive(
+    l: LocalBackend,
+    filter: FilterRules,
+    cancel: CancelFlag,
+    skip_symlinks: bool,
+    dir: str,
+    prefix: str,
+    mut out: Vec<FileEntry>,
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    if cancel.is_cancelled() {
+        fail FairSyncError.Cancelled
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
+    for de in entries {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let name = de.name.clone()
+        if filter.ignore_hidden && name.starts_with(".") {
+            continue
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        let full = std.path.join_in(std.path.host_flavor(), dir, name.clone())
+        let meta = try { std.sys.Fs.lstat(full.clone())? } catch { _ => continue }
+        let kind = match meta.kind {
+            .Dir => EntryKind.Directory
+            .Symlink => EntryKind.Symlink
+            _ => EntryKind.File,
+        }
+        if kind == EntryKind.Symlink && skip_symlinks {
+            continue
+        }
+        let is_dir = kind == EntryKind.Directory
+        let size = if kind == EntryKind.File { meta.len } else { 0 }
+        let mtime_ns = meta.modified.ns
+        if filter.is_included(rel, is_dir) {
+            out.push(FileEntry {
+                rel_path: rel.clone(),
+                kind,
+                size,
+                mtime_ns,
+                hash: .None,
+                remote_id: .None,
+            })
+        }
+        if is_dir {
+            scan_dir_recursive(l, filter, cancel, skip_symlinks, full, rel, mut out)?
+        }
+    }
+}
+
+pub fn compute_hash_local(
+    l: LocalBackend,
+    rel_path: str,
+    algo: HashAlgo,
+    cancel: CancelFlag,
+) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    let meta = try { std.sys.Fs.lstat(abs)? } catch { e => fail io_error(e) }
+    if (algo == HashAlgo.Sha256 || algo == HashAlgo.Blake3) && l.state_db is .Some(db) {
+        let cached = try { db.get_cached_hash(l.display_name, rel_path, meta.len, meta.modified.ns, algo)? } catch { e => fail e }
+        if cached is .Some(h) {
+            return h.clone()
+        }
+    }
+    let digest = hash_path(abs, algo, cancel)?
+    if (algo == HashAlgo.Sha256 || algo == HashAlgo.Blake3) && l.state_db is .Some(db) {
+        let _ = try { db.put_cached_hash(l.display_name, rel_path, meta.len, meta.modified.ns, algo, digest)? } catch { e => fail e }
+    }
+    digest
+}
+
+
+pub fn compute_hash_local_uncached(
+    l: LocalBackend,
+    rel_path: str,
+    algo: HashAlgo,
+    size_hint: u64,
+    cancel: CancelFlag,
+) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    hash_path_sized(abs, algo, size_hint, cancel)?
+}
+
+/// Fast non-cryptographic XXH64 fingerprint for local-only rename pre-filtering.
+pub fn compute_xxh64_local(
+    l: LocalBackend,
+    rel_path: str,
+    size_hint: u64,
+    cancel: CancelFlag,
+) -> u64 needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    let fd = try { std.sys.Fs.open(abs, std.sys.OpenHow.Read)? } catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let cap = hash_buf_cap(size_hint)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let h = std.hash.Xxh64.new(0u64)
+    loop {
+        if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { e => fail io_error(e) }
+        if n == 0 { break }
+        h.update(buf.view_of())
+    }
+    h.finish()
+}
+
+/// Fast exact byte-for-byte comparison of two local files (for confirming XXH64 matches).
+pub fn files_equal_bytes(
+    a_abs: str,
+    b_abs: str,
+    size_hint: u64,
+    cancel: CancelFlag,
+) -> bool needs { std.sys.Fs } fails { FairSyncError } {
+    let fda = try { std.sys.Fs.open(a_abs, std.sys.OpenHow.Read)? } catch { e => fail io_error(e) }
+    let fdb = try { std.sys.Fs.open(b_abs, std.sys.OpenHow.Read)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fda)
+            fail io_error(e)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fda)
+    defer std.sys.Fs.close_quiet(move fdb)
+    let cap = hash_buf_cap(size_hint)
+    let ba = std.bytes.Bytes.with_capacity(cap)
+    let bb = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+        ba.clear()
+        bb.clear()
+        let na = try { std.sys.Fs.read_some(fda, mut ba)? } catch { e => fail io_error(e) }
+        let nb = try { std.sys.Fs.read_some(fdb, mut bb)? } catch { e => fail io_error(e) }
+        if na != nb { return false }
+        if na == 0 { return true }
+        if ba.view_of() != bb.view_of() { return false }
+    }
+}
+
+priv fn hash_buf_cap(size_hint: u64) -> u64 {
+    if size_hint == 0 {
+        65536
+    } else if size_hint < 4096 {
+        4096
+    } else if size_hint > COPY_CHUNK {
+        COPY_CHUNK
+    } else {
+        size_hint
+    }
+}
+
+priv fn hash_path(abs: str, algo: HashAlgo, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    hash_path_sized(abs, algo, 0, cancel)?
+}
+
+priv fn hash_path_sized(abs: str, algo: HashAlgo, size_hint: u64, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    if algo == HashAlgo.Md5 {
+        if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+        let data = try { std.sys.Fs.read(abs)? } catch { e => fail io_error(e) }
+        let dig = std.crypto.md5(data)
+        return std.enc.hex_str(dig)
+    }
+    let fd = try { std.sys.Fs.open(abs, std.sys.OpenHow.Read)? } catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    hash_fd_sized(fd, algo, size_hint, cancel)?
+}
+
+/// Hash an open file descriptor using a buffer sized to the file (clamped to [4 KiB, 1 MiB]).
+pub fn hash_fd(fd: std.os.Fd, algo: HashAlgo, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    hash_fd_sized(fd, algo, 0, cancel)?
+}
+
+pub fn hash_fd_sized(fd: std.os.Fd, algo: HashAlgo, size_hint: u64, cancel: CancelFlag) -> str needs { std.sys.Fs } fails { FairSyncError } {
+    let cap = hash_buf_cap(size_hint)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    if algo == HashAlgo.Sha256 {
+        let h = std.crypto.Sha256.new()
+        loop {
+            if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+            buf.clear()
+            let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { e => fail io_error(e) }
+            if n == 0 { break }
+            h.update(buf.view_of())
+        }
+        let out = h.finish()
+        return std.enc.hex_str(out)
+    }
+    if algo == HashAlgo.Md5 {
+        let all = std.bytes.Bytes.with_capacity(cap)
+        loop {
+            if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+            buf.clear()
+            let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { e => fail io_error(e) }
+            if n == 0 { break }
+            all.push_bytes(buf.view_of())
+        }
+        let outm = std.crypto.md5(all.view_of())
+        return std.enc.hex_str(outm)
+    }
+    let hb = std.hash.Blake3.new()
+    loop {
+        if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch { e => fail io_error(e) }
+        if n == 0 { break }
+        hb.update(buf.view_of())
+    }
+    let outb = hb.finish()
+    std.enc.hex_str(outb)
+}
+
+pub fn make_temp_path(dest_abs: str) -> str {
+    let flavor = std.path.host_flavor()
+    let parent = try { std.path.parent_in(flavor, dest_abs)? } catch { std.NotFound { .. } => "" }
+    let file = try { std.path.file_name_in(flavor, dest_abs)? } catch { std.NotFound { .. } => "file" }
+    let tmp_name = ""
+    tmp_name.push(".")
+    tmp_name.push(file)
+    tmp_name.push(".")
+    tmp_name.push_u64(std.os.current_pid().to_u64())
+    tmp_name.push(TEMP_SUFFIX)
+    if parent.is_empty() { tmp_name } else { std.path.join_in(flavor, parent, tmp_name) }
+}
+
+pub fn is_temp_file_name(name: str) -> bool {
+    name.ends_with(TEMP_SUFFIX) || name.ends_with(".ffs_tmp")
+}
+
+/// Removes stale staging files (`*.fairsync_tmp`, `*.ffs_tmp`) under `root`
+/// whose modification time is at or before `cutoff_ns`. Used for crash
+/// recovery so slow/interrupted runs do not leave permanent clutter.
+pub fn cleanup_stale_temp_files(root: str, cutoff_ns: i64) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    let present = try { std.sys.Fs.exists(root)? } catch { _ => false }
+    if present {
+        cleanup_temp_dir(root, cutoff_ns, mut removed)
+    }
+    removed
+}
+
+priv fn cleanup_temp_dir(dir: str, cutoff_ns: i64, mut removed: u64) -> () needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return () }
+    for de in entries {
+        let name = de.name.clone()
+        if name == "." || name == ".." {
+            continue
+        }
+        let full = std.path.join_in(std.path.host_flavor(), dir, name.clone())
+        let st = try { std.sys.Fs.lstat(full.clone())? } catch { _ => continue }
+        if st.kind is std.sys.FileKind.Dir {
+            cleanup_temp_dir(full, cutoff_ns, mut removed)
+        } else if st.kind is std.sys.FileKind.File && is_temp_file_name(name) {
+            if st.modified.ns <= cutoff_ns {
+                try { std.sys.Fs.remove(full)? } catch { _ => () }
+                removed += 1
+            }
+        }
+    }
+}
+
+/// Removes stale remote->remote staging files in the shared temp directory.
+pub fn cleanup_stale_stage_files(dir: str, cutoff_ns: i64) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return 0 }
+    for de in entries {
+        let name = de.name.clone()
+        if !name.starts_with("fairsync_stage_") {
+            continue
+        }
+        let full = std.path.join_in(std.path.host_flavor(), dir, name.clone())
+        let st = try { std.sys.Fs.lstat(full.clone())? } catch { _ => continue }
+        if st.kind is std.sys.FileKind.File && st.modified.ns <= cutoff_ns {
+            try { std.sys.Fs.remove(full)? } catch { _ => () }
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Copies `src_abs` to `dest_abs` transactionally via `.fairsync_tmp`, preserving mtime.
+/// Returns bytes copied and reports chunks to `metrics` when supplied.
+pub fn copy_local_transactional(
+    src_abs: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    copy_local_transactional_full(src_abs, dest_abs, mtime_ns, cancel, metrics, count_bytes, false, true, false, false, bw)?
+}
+
+pub fn copy_local_transactional_opts(
+    src_abs: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    copy_local_transactional_full(src_abs, dest_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, false, false, bw)?
+}
+
+pub fn copy_local_transactional_full(
+    src_abs: str,
+    dest_abs: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let src_meta = try { std.sys.Fs.lstat(src_abs)? } catch { e => fail io_error(e) }
+    if skip_symlinks && src_meta.kind is .Symlink {
+        fail FairSyncError.InvalidConfig { message: "Refusing to follow symlink source: $src_abs" }
+    }
+    if delta_transfer && src_meta.len >= DELTA_MIN_BYTES {
+        let dst_meta_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest_abs)?) } catch { _ => .None }
+        if dst_meta_opt is .Some(dm) && dm.kind is std.sys.FileKind.File {
+            let delta_res: Result<u64, FairSyncError> = try {
+                .Ok(copy_local_delta(src_abs, dest_abs, src_meta, dm.len, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, bw)?)
+            } catch {
+                e => .Err(e)
+            }
+            if delta_res is .Ok(written) {
+                return written
+            }
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let parent = try { std.path.parent_in(flavor, dest_abs)? } catch { std.NotFound { .. } => "" }
+    let tmp_path = make_temp_path(dest_abs)
+    let open_how = if skip_symlinks { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.Read }
+    let src_fd = try { std.sys.Fs.open(src_abs, open_how)? } catch { e => fail io_error(e) }
+    // Optimistically open the temp file without make_dir_all (saves a syscall per file
+    // when parent directories were already created); fall back to make_dir_all on failure.
+    let dst_fd_opt: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        e => .Err(e)
+    }
+    let dst_fd = match move dst_fd_opt {
+        .Ok(f) => f,
+        .Err(_) => {
+            if !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move src_fd)
+                        fail io_error(e)
+                    }
+                }
+            }
+            try {
+                std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+            } catch {
+                e => {
+                    std.sys.Fs.close_quiet(move src_fd)
+                    fail io_error(e)
+                }
+            }
+        }
+    }
+    let counted: u64 = 0
+    let copied = try {
+        copy_stream(src_fd, dst_fd, cancel, metrics, count_bytes, bw, mut counted)?
+    } catch {
+        e => {
+            if count_bytes && counted > 0 {
+                SyncMetrics.sub_bytes(metrics, counted)
+            }
+            std.sys.Fs.close_quiet(move dst_fd)
+            std.sys.Fs.close_quiet(move src_fd)
+            remove_quiet(tmp_path)
+            fail e
+        }
+    }
+    if preserve_perms {
+        let mode = (src_meta.mode & 0o7777u16).to_u32()
+        if mode != 0 {
+            let raw_out = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(dst_fd))
+            try { std.os.fchmod(raw_out, mode)? } catch { _ => () }
+        }
+    }
+    if fsync_on_write {
+        try {
+            std.sys.Fs.sync(dst_fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => {
+                if count_bytes && counted > 0 {
+                    SyncMetrics.sub_bytes(metrics, counted)
+                }
+                std.sys.Fs.close_quiet(move dst_fd)
+                std.sys.Fs.close_quiet(move src_fd)
+                remove_quiet(tmp_path)
+                fail io_error(e)
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move dst_fd)
+    std.sys.Fs.close_quiet(move src_fd)
+    if mtime_ns > 0 {
+        let ts = std.time.Timestamp { ns: mtime_ns }
+        try {
+            std.sys.Fs.set_times_nofollow(tmp_path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+        } catch {
+            _ => ()
+        }
+    }
+    try { std.sys.Fs.rename(tmp_path, dest_abs)? } catch {
+        e => {
+            if count_bytes && counted > 0 {
+                SyncMetrics.sub_bytes(metrics, counted)
+            }
+            remove_quiet(tmp_path)
+            fail io_error(e)
+        }
+    }
+    if fsync_on_write && !parent.is_empty() {
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        } catch {
+            _ => ()
+        }
+    }
+    copied
+}
+
+/// Block-level delta updater: compares 1 MiB blocks by BLAKE3 digest and writes only
+/// changed blocks via `write_at`. Returns bytes written to destination.
+pub fn copy_local_delta_with_block(
+    src_abs: str,
+    dest_abs: str,
+    block_size: u64,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    bw: BandwidthLimiter,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let src_meta = try { std.sys.Fs.lstat(src_abs)? } catch { e => fail io_error(e) }
+    let dst_meta = try { std.sys.Fs.lstat(dest_abs)? } catch { e => fail io_error(e) }
+    copy_local_delta_inner(src_abs, dest_abs, src_meta, dst_meta.len, block_size, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, bw)?
+}
+
+priv fn copy_local_delta(
+    src_abs: str,
+    dest_abs: str,
+    src_meta: std.sys.Stat,
+    dst_len: u64,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    bw: BandwidthLimiter,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    copy_local_delta_inner(src_abs, dest_abs, src_meta, dst_len, DELTA_BLOCK_BYTES, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, bw)?
+}
+
+priv fn copy_local_delta_inner(
+    src_abs: str,
+    dest_abs: str,
+    src_meta: std.sys.Stat,
+    dst_len: u64,
+    block_size: u64,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    bw: BandwidthLimiter,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let bsz = if block_size == 0 { DELTA_BLOCK_BYTES } else { block_size }
+    let open_src = if skip_symlinks { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.Read }
+    let src_fd = try { std.sys.Fs.open(src_abs, open_src)? } catch { e => fail io_error(e) }
+    let dst_fd = try { std.sys.Fs.open(dest_abs, std.sys.OpenHow.ReadWriteNoFollow)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move src_fd)
+            fail io_error(e)
+        }
+    }
+    let src_len = src_meta.len
+    let sbuf = std.bytes.Bytes.with_capacity(bsz)
+    let dbuf = std.bytes.Bytes.with_capacity(bsz)
+    let written: u64 = 0
+    let counted: u64 = 0
+    let offset: u64 = 0
+    let failure: Option<FairSyncError> = .None
+    while offset < src_len {
+        if cancel.is_cancelled() {
+            failure = .Some(FairSyncError.Cancelled)
+            break
+        }
+        let want = if src_len - offset > bsz { bsz } else { src_len - offset }
+        sbuf.clear()
+        let sn = try { std.sys.Fs.read_at(src_fd, offset, want, mut sbuf)? } catch {
+            e => {
+                failure = .Some(io_error(e))
+                break
+            }
+        }
+        if sn == 0 {
+            break
+        }
+        let same = false
+        if offset + sn <= dst_len {
+            dbuf.clear()
+            let dn: u64 = try { std.sys.Fs.read_at(dst_fd, offset, sn, mut dbuf)? } catch { _ => 0 }
+            if dn == sn {
+                // Direct byte comparison avoids cryptographic hashing when both blocks
+                // are already in memory (exact, zero collision risk, much faster).
+                same = sbuf.view_of() == dbuf.view_of()
+            }
+        }
+        if !same {
+            let bw_res: Result<(), FairSyncError> = try { .Ok(bw.acquire(sn, cancel)?) } catch { e => .Err(e) }
+            if bw_res is .Err(e) {
+                failure = .Some(e)
+                break
+            }
+            let cur: u64 = 0
+            let sview = sbuf.view_of()
+            while cur < sn {
+                let w = try { std.sys.Fs.write_at(dst_fd, offset + cur, sview[cur..sn])? } catch {
+                    e => {
+                        failure = .Some(io_error(e))
+                        break
+                    }
+                }
+                if w == 0 {
+                    failure = .Some(FairSyncError.Io { message: "short write_at during delta update" })
+                    break
+                }
+                cur += w
+            }
+            if failure is .Some(_) {
+                break
+            }
+            written += sn
+            if count_bytes {
+                SyncMetrics.add_bytes(metrics, sn)
+                counted += sn
+            }
+        }
+        offset += sn
+    }
+    if failure is .None && dst_len != src_len {
+        try { std.sys.Fs.truncate(dst_fd, src_len)? } catch {
+            e => failure = .Some(io_error(e))
+        }
+    }
+    if failure is .None && preserve_perms {
+        let mode = (src_meta.mode & 0o7777u16).to_u32()
+        if mode != 0 {
+            let raw_out = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(dst_fd))
+            try { std.os.fchmod(raw_out, mode)? } catch { _ => () }
+        }
+    }
+    if failure is .None && fsync_on_write {
+        try { std.sys.Fs.sync(dst_fd, std.os.SyncMode.Stable)? } catch {
+            e => failure = .Some(io_error(e))
+        }
+    }
+    std.sys.Fs.close_quiet(move dst_fd)
+    std.sys.Fs.close_quiet(move src_fd)
+    if failure is .Some(err) {
+        if count_bytes && counted > 0 {
+            SyncMetrics.sub_bytes(metrics, counted)
+        }
+        fail err
+    }
+    if mtime_ns > 0 {
+        let ts = std.time.Timestamp { ns: mtime_ns }
+        try {
+            std.sys.Fs.set_times_nofollow(dest_abs, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+        } catch {
+            _ => ()
+        }
+    }
+    written
+}
+
+priv fn copy_stream(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    bw: BandwidthLimiter,
+    mut counted: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, CopyRangeSys } fails { FairSyncError } {
+    let src_len = try { std.sys.Fs.size(src_fd)? } catch { e => fail io_error(e) }
+    if src_len > 65536 {
+        try { std.sys.Fs.truncate(dst_fd, src_len)? } catch { _ => () }
+    }
+    let copied = 0
+    if std.os.target() is .Linux && src_len > 0 && !bw.is_limited() {
+        let bin = std.os.Fd.borrow(src_fd)
+        let bout = std.os.Fd.borrow(dst_fd)
+        let raw_in = std.os.BorrowedFd.raw_fd(bin)
+        let raw_out = std.os.BorrowedFd.raw_fd(bout)
+        let remaining = src_len
+        let fallback = false
+        while remaining > 0 {
+            if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+            let chunk_len = if remaining > COPY_RANGE_CHUNK { COPY_RANGE_CHUNK } else { remaining }
+            let res: Result<i64, std.os.Errno> = try {
+                .Ok(CopyRangeSys.copy_file_range(
+                    raw_in,
+                    Option.None,
+                    raw_out,
+                    Option.None,
+                    chunk_len,
+                    0u32,
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(n) => {
+                    if n <= 0 { break }
+                    let got = n.to_u64()
+                    copied += got
+                    remaining -= got
+                    if count_bytes {
+                        SyncMetrics.add_bytes(metrics, got)
+                        counted += got
+                    }
+                }
+                .Err(e) => {
+                    let code = e.code
+                    if code == std.os.EINTR {
+                        continue
+                    }
+                    // Kernel/fs does not support copy_file_range (or, in tests, the
+                    // descriptor is not a real OS fd): continue with read/write from
+                    // the current offsets.
+                    fallback = true
+                    break
+                }
+            }
+        }
+        if !fallback {
+            return copied
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    loop {
+        if cancel.is_cancelled() { fail FairSyncError.Cancelled }
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(src_fd, mut buf)? } catch { e => fail io_error(e) }
+        if n == 0 { break }
+        bw.acquire(n, cancel)?
+        try { std.sys.Fs.write_all(dst_fd, buf.view_of())? } catch { e => fail io_error(e) }
+        copied += n
+        if count_bytes {
+            SyncMetrics.add_bytes(metrics, n)
+            counted += n
+        }
+    }
+    copied
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { _ => () }
+}
+
+pub fn create_dir_local(l: LocalBackend, rel_path: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    try { std.sys.Fs.make_dir_all(abs)? } catch { e => fail io_error(e) }
+}
+
+pub fn delete_file_local(l: LocalBackend, rel_path: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    let exists = try { std.sys.Fs.exists(abs)? } catch { e => fail io_error(e) }
+    if exists {
+        try { std.sys.Fs.remove(abs)? } catch { e => fail io_error(e) }
+    }
+}
+
+pub fn delete_dir_local(l: LocalBackend, rel_path: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let abs = l.resolve_rel(rel_path)
+    let exists = try { std.sys.Fs.exists(abs)? } catch { e => fail io_error(e) }
+    if exists {
+        try { std.sys.Fs.remove_tree(abs)? } catch { e => fail io_error(e) }
+    }
+}
+
+pub fn rename_local(l: LocalBackend, from_rel: str, to_rel: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    if has_parent_traversal(from_rel) || has_parent_traversal(to_rel) {
+        fail FairSyncError.InvalidConfig { message: "Refusing path traversal in rename: $from_rel -> $to_rel" }
+    }
+    let from_abs = l.resolve_rel(from_rel)
+    let to_abs = l.resolve_rel(to_rel)
+    let flavor = std.path.host_flavor()
+    let parent = try { std.path.parent_in(flavor, to_abs)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(e) }
+    }
+    try { std.sys.Fs.rename(from_abs, to_abs)? } catch { e => fail io_error(e) }
+}
+
+pub fn copy_local_to_local(
+    src_root: str,
+    dst_root: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    copy_local_to_local_full(src_root, dst_root, rel_path, mtime_ns, cancel, metrics, count_bytes, false, true, false, false, bw)?
+}
+
+pub fn copy_local_to_local_opts(
+    src_root: str,
+    dst_root: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    copy_local_to_local_full(src_root, dst_root, rel_path, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, false, false, bw)?
+}
+
+pub fn copy_local_to_local_full(
+    src_root: str,
+    dst_root: str,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    count_bytes: bool,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, CopyRangeSys } fails { FairSyncError } {
+    if has_parent_traversal(rel_path) {
+        fail FairSyncError.InvalidConfig { message: "Refusing path traversal in relative path: $rel_path" }
+    }
+    let src_abs = resolve_under(src_root, rel_path)
+    let dst_abs = resolve_under(dst_root, rel_path)
+    copy_local_transactional_full(src_abs, dst_abs, mtime_ns, cancel, metrics, count_bytes, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+}
+
+test "local_scan_and_transactional_copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/src/sub")?
+        std.sys.Fs.write("/src/sub/hello.txt", std.bytes.of_str("hello fairsync"))?
+        let db = StateDb.open_in_memory()?
+        defer StateDb.close(move db)
+        let left = LocalBackend.new("/src", .Some(db.share()))
+        defer LocalBackend.release(move left)
+        let right = LocalBackend.new("/dst", .Some(db.share()))
+        defer LocalBackend.release(move right)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let entries = scan_local(left, FilterRules.default(), cancel)?
+        assert entries.len() == 2
+        let f = entries.get_view(1) ?? fail FairSyncError.InvalidConfig { message: "missing" }
+        assert f.rel_path == "sub/hello.txt"
+        let copied = copy_local_to_local("/src", "/dst", "sub/hello.txt", f.mtime_ns, cancel, metrics, true)?
+        assert copied == 14
+        assert std.sys.Fs.read_text("/dst/sub/hello.txt")? == "hello fairsync"
+        let h1 = compute_hash_local(left, "sub/hello.txt", HashAlgo.Sha256, cancel)?
+        let h2 = compute_hash_local(right, "sub/hello.txt", HashAlgo.Sha256, cancel)?
+        assert h1 == h2
+        assert h1.len() == 64
+        let h3 = compute_hash_local(left, "sub/hello.txt", HashAlgo.Blake3, cancel)?
+        assert h3.len() == 64
+        let h4 = compute_hash_local(left, "sub/hello.txt", HashAlgo.Md5, cancel)?
+        assert h4.len() == 32
+    }
+}
+
+test "cleanup stale temp files and stage leftovers" {
+    provide { std.sys.MemFs, CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/dst/sub")?
+        std.sys.Fs.write("/dst/sub/.a.txt.123.fairsync_tmp", std.bytes.of_str("partial"))?
+        std.sys.Fs.write("/dst/sub/.b.txt.ffs_tmp", std.bytes.of_str("partial"))?
+        std.sys.Fs.write("/dst/sub/keep.txt", std.bytes.of_str("real"))?
+        let removed = cleanup_stale_temp_files("/dst", 9_000_000_000_000_000_000)
+        assert removed == 2
+        assert !std.sys.Fs.exists("/dst/sub/.a.txt.123.fairsync_tmp")?
+        assert !std.sys.Fs.exists("/dst/sub/.b.txt.ffs_tmp")?
+        assert std.sys.Fs.exists("/dst/sub/keep.txt")?
+
+        std.sys.Fs.write("/dst/fresh.fairsync_tmp", std.bytes.of_str("fresh"))?
+        assert cleanup_stale_temp_files("/dst", -1) == 0
+        assert std.sys.Fs.exists("/dst/fresh.fairsync_tmp")?
+
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/fairsync_stage_42_a.txt", std.bytes.of_str("stage"))?
+        std.sys.Fs.write("/tmp/unrelated.txt", std.bytes.of_str("keep"))?
+        assert cleanup_stale_stage_files("/tmp", 9_000_000_000_000_000_000) == 1
+        assert !std.sys.Fs.exists("/tmp/fairsync_stage_42_a.txt")?
+        assert std.sys.Fs.exists("/tmp/unrelated.txt")?
+    }
+}
+
+test "symlinks skipped on scan and refused on copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/src/real_dir")?
+        std.sys.Fs.write("/src/keep.txt", std.bytes.of_str("ok"))?
+        std.sys.Fs.write("/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("/secret.txt", "/src/link.txt")?
+        std.sys.Fs.symlink("/src/real_dir", "/src/link_dir")?
+        let left = LocalBackend.new("/src", .None)
+        defer LocalBackend.release(move left)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+
+        let entries = scan_local(left, FilterRules.default(), cancel)?
+        assert entries.len() == 2
+        let refused = try {
+            let _ = copy_local_transactional_opts("/src/link.txt", "/dst/link.txt", 0, cancel, metrics, false, false, true)?
+            false
+        } catch {
+            FairSyncError.InvalidConfig { message } => message.contains("symlink")
+            _ => false
+        }
+        assert refused
+
+        let copied = copy_local_transactional_opts("/src/keep.txt", "/dst/keep.txt", 0, cancel, metrics, true, true, true)?
+        assert copied == 2
+        assert std.sys.Fs.read_text("/dst/keep.txt")? == "ok"
+    }
+}
+
+test "overlapping roots detected without false positives" {
+    assert paths_overlap("/a/b", "/a/b")
+    assert paths_overlap("/a/b", "/a/b/c")
+    assert paths_overlap("/a/b/c", "/a/b")
+    assert paths_overlap("/a/b/../b", "/a/b")
+    assert !paths_overlap("/a/foo", "/a/foobar")
+    assert !paths_overlap("/a/left", "/a/right")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pair/sub")?
+        std.sys.Fs.make_dir_all("/other")?
+        let rejected = try {
+            check_overlapping_roots("/pair", "/pair/sub")?
+            false
+        } catch {
+            FairSyncError.InvalidConfig { message } => message.contains("overlapping")
+            _ => false
+        }
+        assert rejected
+        check_overlapping_roots("/pair", "/other")?
+    }
+}
+
+test "pair lock acquires writes pid and releases cleanly" {
+    provide { std.sys.MemFs } {
+        let lock = PairLock.acquire("/locks", "pair/1:test")?
+        let path = lock.path.clone()
+        PairLock.release(move lock)
+        assert std.sys.Fs.exists(path)?
+        // Re-acquiring after release must succeed.
+        let lock2 = PairLock.acquire("/locks", "pair/1:test")?
+        PairLock.release(move lock2)
+    }
+}
+
+test "delta updater writes only changed blocks and truncates" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/d")?
+        // Build 4 blocks of 1024 bytes; modify only block 2.
+        let src_bytes = std.bytes.Bytes.with_capacity(4096)
+        let dst_bytes = std.bytes.Bytes.with_capacity(4600)
+        for i in 0..4096 {
+            let b: u8 = if i >= 2048 && i < 3072 { 'Z' } else { 'A' }
+            src_bytes.push_byte(b)
+        }
+        for i in 0..4600 {
+            dst_bytes.push_byte('A')
+        }
+        std.sys.Fs.write("/d/src.bin", src_bytes.view_of().to_vec())?
+        std.sys.Fs.write("/d/dst.bin", dst_bytes.view_of().to_vec())?
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let bw = BandwidthLimiter.unlimited()
+        defer BandwidthLimiter.release(move bw)
+        let written = copy_local_delta_with_block("/d/src.bin", "/d/dst.bin", 1024, 0, cancel, metrics, true, true, true, false, bw)?
+        assert written == 1024
+        assert SyncMetrics.bytes_transferred(metrics) == 1024
+        let out = std.sys.Fs.read("/d/dst.bin")?
+        assert out.len() == 4096
+        assert out == src_bytes.view_of().to_vec()
+    }
+}

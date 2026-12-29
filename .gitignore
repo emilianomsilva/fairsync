@@ -1,0 +1,10 @@
+/target/
+/reference/
+.env
+*.env
+!fairsync.env.example
+*.db
+*.db-wal
+*.db-shm
+*.fairsync_tmp
+*.ffs_tmp

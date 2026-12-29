@@ -1,0 +1,435 @@
+namespace fairsync.gui
+
+@derive(Copy, Eq, Show)
+pub enum RunState {
+    Idle
+    Scanning
+    PlanReady
+    Syncing
+    Finished
+    Cancelled
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlanFilter {
+    All
+    CopyRight
+    CopyLeft
+    Deletes
+    Conflicts
+    Unchanged
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    CompareSettings
+    FilterSettings
+    SyncSettings
+    Preferences
+    OAuth
+    Ls
+    About
+}
+
+pub struct ModalState {
+    pub show_cmp_settings: bool = false
+    pub show_filter_settings: bool = false
+    pub show_sync_settings: bool = false
+    pub show_preferences: bool = false
+    pub show_oauth: bool = false
+    pub show_ls: bool = false
+    pub show_about: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoolField {
+    DryRun
+    IgnoreHidden
+    IgnoreWorkspace
+    CleanupTemp
+    DarkMode
+    ShowConfig
+    ShowOverview
+    ShowFolders
+    ShowViewFilter
+    ShowPlot
+    ShowLogs
+    ShowFind
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextFieldId {
+    Exclude
+    Include
+    PairId
+    VersionFolder
+    BalancedPct
+    FixedWorkers
+    MtimeTolerance
+    SmallThreshold
+    MaxLargeWorkers
+    DbPath
+    OAuthAccount
+    OAuthClientId
+    OAuthClientSecret
+    NewProfileName
+    Search
+    LsTarget
+}
+
+@derive(Copy, Eq, Show)
+pub enum PairText {
+    LeftLocal
+    LeftAccount
+    LeftFolder
+    RightLocal
+    RightAccount
+    RightFolder
+}
+
+pub enum GuiMsg {
+    Poll
+    Compare
+    Sync
+    Stop
+    SetBool(BoolField, bool)
+    SetText(TextFieldId, str)
+    SetPairText(PairText, u64, str)
+    SetPairKind { pair_idx: u64, left: bool, gdrive: bool }
+    AddPair
+    RemovePair(u64)
+    SwapPair(u64)
+    PickPairFolder { pair_idx: u64, left: bool }
+    PickVersionFolder
+    PickLsFolder
+    SetSyncMode(fairsync.core.SyncMode)
+    SetCompareMode(fairsync.core.CompareMode)
+    SetPolicy(PolicyKind)
+    SetDeletion(fairsync.core.DeletionPolicy)
+    SetVersionStyle(fairsync.core.VersioningStyle)
+    SetPlanFilter(PlanFilter)
+    ToggleRow(u64, str)
+    OverrideAction(u64, str, fairsync.core.SyncAction)
+    SelectAll
+    DeselectAll
+    ClearOverview
+    SelectOverview(str)
+    SelectProfile(u64)
+    DeleteProfile(u64)
+    SaveProfile
+    OpenModal(ModalKind)
+    CloseModal(ModalKind)
+    CloseAllModals
+    ResetLayout
+    ResetJob
+    ToggleTheme
+    StartOAuth
+    StartLs
+    ExportCsv
+    ExportJson
+    ExportLsJson
+    ClearLogs
+    Minimize
+    ToggleMaximize
+    Quit
+}
+
+pub struct DisplayOp {
+    pub pair_idx: u64
+    pub op: fairsync.core.PlannedOp
+}
+
+pub struct OverviewFolder {
+    pub path: str
+    pub items: u64
+    pub bytes: u64
+}
+
+@derive(Eq)
+pub struct UncheckedOp {
+    pub pair_idx: u64
+    pub rel_path: str
+}
+
+@derive(Copy)
+pub struct PlotSample {
+    pub t_sec: f32
+    pub value: f32
+}
+
+pub struct GuiJobConfig {
+    pub pairs: Vec<FolderPairConfig>
+    pub sync_mode: fairsync.core.SyncMode
+    pub compare_mode: fairsync.core.CompareMode
+    pub dry_run: bool
+    pub policy_kind: PolicyKind
+    pub balanced_cpu_pct: f32
+    pub fixed_workers: u64
+    pub exclude_globs: str
+    pub include_globs: str
+    pub ignore_hidden: bool
+    pub custom_pair_id: str
+    pub mtime_tolerance_secs: i64
+    pub ignore_google_workspace_docs: bool
+    pub db_path: str
+    pub gdrive_tokens: Vec<(str, str)>
+    pub deletion_policy: fairsync.core.DeletionPolicy
+    pub versioning_style: fairsync.core.VersioningStyle
+    pub versioning_folder: str
+    pub small_file_threshold_kib: u64
+    pub max_large_file_workers: u64
+    pub cleanup_temp_files: bool
+}
+
+pub struct GuiCompareRequest {
+    pub job: GuiJobConfig
+}
+
+pub struct GuiSyncRequest {
+    pub job: GuiJobConfig
+    pub plans: Vec<fairsync.core.SyncPlan>
+}
+
+pub struct GuiAuthRequest {
+    pub account: str
+    pub client_id: str
+    pub client_secret: str
+    pub have_client_id: bool
+    pub have_client_secret: bool
+    pub token_path: str
+}
+
+pub struct GuiLsRequest {
+    pub target: str
+    pub exclude_globs: str
+    pub include_globs: str
+    pub ignore_hidden: bool
+    pub ignore_google_workspace_docs: bool
+    pub gdrive_token: str
+}
+
+pub enum GuiCommand {
+    Compare(GuiCompareRequest)
+    Sync(GuiSyncRequest)
+    Auth(GuiAuthRequest)
+    Ls(GuiLsRequest)
+    Shutdown
+}
+
+pub enum GuiUpdate {
+    Plans { plans: Vec<fairsync.core.SyncPlan> }
+    CompareFailed { message: str }
+    SyncFinished { snapshot: fairsync.core.TelemetrySnapshot }
+    SyncFailed { message: str }
+    SyncCancelled
+    Log { line: str }
+    AuthUrl { url: str }
+    AuthDone { ok: bool, message: str }
+    LsDone { ok: bool, entries: Vec<fairsync.core.FileEntry>, message: str }
+}
+
+@derive(std.Json)
+pub struct PlanExport {
+    pub plans: Vec<fairsync.core.SyncPlan>
+    pub telemetry: fairsync.core.TelemetrySnapshot
+}
+
+pub struct GuiState {
+    pub settings: AppSettings
+    pub window_handle: u64 = 0
+    pub modals: ModalState
+
+    pub show_config_panel: bool = true
+    pub show_overview_panel: bool = true
+    pub show_folders_panel: bool = true
+    pub show_view_filter_bar: bool = true
+    pub show_telemetry_plot: bool = true
+    pub show_logs: bool = false
+    pub show_find_bar: bool = false
+
+    pub profiles: Vec<SyncJobProfile> = []
+    pub selected_profile: i64 = -1
+    pub new_profile_name: str = ""
+
+    pub pairs: Vec<FolderPairConfig> = []
+    pub sync_mode: fairsync.core.SyncMode = .Mirror
+    pub compare_mode: fairsync.core.CompareMode = .TimeAndSize
+    pub dry_run: bool = false
+    pub policy_kind: PolicyKind = .AutoMax
+    pub balanced_cpu_pct: f32 = 75.0
+    pub fixed_workers: u64 = 4
+    pub exclude_globs: str = ""
+    pub include_globs: str = ""
+    pub ignore_hidden: bool = false
+    pub custom_pair_id: str = ""
+    pub deletion_policy: fairsync.core.DeletionPolicy = .Permanent
+    pub versioning_style: fairsync.core.VersioningStyle = .TimestampFolder
+    pub versioning_folder: str = ""
+
+    pub run_state: RunState = .Idle
+    pub status_message: str = "Ready. Choose folders and press Compare (F5)."
+    pub pair_plans: Vec<fairsync.core.SyncPlan> = []
+    pub display_ops: Vec<DisplayOp> = []
+    pub overview_folders: Vec<OverviewFolder> = []
+    pub selected_overview_prefix: str = ""
+    pub unchecked_ops: Vec<UncheckedOp> = []
+    pub plan_filter: PlanFilter = .All
+    pub search_query: str = ""
+
+    pub snapshot: fairsync.core.TelemetrySnapshot = fairsync.core.TelemetrySnapshot {}
+    pub throughput_history: Vec<PlotSample> = []
+    pub workers_history: Vec<PlotSample> = []
+    pub target_history: Vec<PlotSample> = []
+    pub run_started_ns: u64 = 0
+    pub last_sample_ns: u64 = 0
+    pub logs: Vec<str> = []
+
+    pub oauth_account: str = "default"
+    pub oauth_client_id: str = ""
+    pub oauth_client_secret: str = ""
+    pub oauth_status: str = ""
+    pub oauth_url: str = ""
+    pub oauth_busy: bool = false
+
+    pub ls_target: str = ""
+    pub ls_entries: Vec<fairsync.core.FileEntry> = []
+    pub ls_status: str = ""
+    pub ls_busy: bool = false
+}
+
+pub fn GuiState.new(move settings: AppSettings, move profiles: Vec<SyncJobProfile>) -> GuiState {
+    GuiState {
+        settings,
+        modals: ModalState {},
+        profiles,
+        pairs: [FolderPairConfig.default()],
+    }
+}
+
+pub fn GuiState.is_busy(s: GuiState) -> bool {
+    s.run_state == RunState.Scanning || s.run_state == RunState.Syncing
+}
+
+pub fn GuiState.push_log(mut s: GuiState, move msg: str) {
+    s.logs.push(move msg)
+    if s.logs.len() > 300 {
+        std.Vec.drop_front(mut s.logs, 1)
+    }
+}
+
+pub fn GuiState.job_config(s: GuiState) -> GuiJobConfig {
+    let pairs_copy: Vec<FolderPairConfig> = []
+    for p in s.pairs {
+        pairs_copy.push(p.clone())
+    }
+    GuiJobConfig {
+        pairs: pairs_copy,
+        sync_mode: s.sync_mode,
+        compare_mode: s.compare_mode,
+        dry_run: s.dry_run,
+        policy_kind: s.policy_kind,
+        balanced_cpu_pct: s.balanced_cpu_pct,
+        fixed_workers: s.fixed_workers,
+        exclude_globs: s.exclude_globs.clone(),
+        include_globs: s.include_globs.clone(),
+        ignore_hidden: s.ignore_hidden,
+        custom_pair_id: s.custom_pair_id.clone(),
+        mtime_tolerance_secs: s.settings.mtime_tolerance_secs,
+        ignore_google_workspace_docs: s.settings.ignore_google_workspace_docs,
+        db_path: "",
+        gdrive_tokens: [],
+        deletion_policy: s.deletion_policy,
+        versioning_style: s.versioning_style,
+        versioning_folder: s.versioning_folder.clone(),
+        small_file_threshold_kib: s.settings.small_file_threshold_kib,
+        max_large_file_workers: s.settings.max_large_file_workers,
+        cleanup_temp_files: s.settings.cleanup_temp_files,
+    }
+}
+
+pub fn build_display_ops(plans: Vec<fairsync.core.SyncPlan>) -> Vec<DisplayOp> {
+    let out: Vec<DisplayOp> = []
+    let idx = 0
+    while idx < plans.len() {
+        for op in plans[idx].ops {
+            out.push(DisplayOp { pair_idx: idx, op: op.clone() })
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn build_overview_tree(ops: [DisplayOp]) -> Vec<OverviewFolder> {
+    let map: Map<str, (u64, u64)> = Map.new()
+    for d in ops {
+        let top = d.op.rel_path.split("/").get(0) ?? ""
+        if top.is_empty() {
+            continue
+        }
+        let sz = if d.op.left is .Some(e) { e.size } else if d.op.right is .Some(e) { e.size } else { 0 }
+        let cur = map.lookup_str(top) ?? (0, 0)
+        map.insert(top.clone(), (cur.0 + 1, cur.1 + sz))
+    }
+    let out: Vec<OverviewFolder> = []
+    let keys = map.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        if map.lookup_str(k) is .Some(v) {
+            out.push(OverviewFolder { path: k.clone(), items: v.0, bytes: v.1 })
+        }
+    }
+    out
+}
+
+pub fn recompute_plan_counts(mut plan: fairsync.core.SyncPlan) {
+    plan.copy_to_right_count = 0
+    plan.copy_to_left_count = 0
+    plan.delete_right_count = 0
+    plan.delete_left_count = 0
+    plan.dir_create_count = 0
+    plan.conflict_count = 0
+    plan.unchanged_count = 0
+    plan.total_bytes_to_transfer = 0
+    for op in plan.ops {
+        match op.action {
+            .CopyToRight => {
+                plan.copy_to_right_count += 1
+                plan.total_bytes_to_transfer += op.bytes_to_transfer
+            }
+            .CopyToLeft => {
+                plan.copy_to_left_count += 1
+                plan.total_bytes_to_transfer += op.bytes_to_transfer
+            }
+            .DeleteRight => plan.delete_right_count += 1,
+            .DeleteLeft => plan.delete_left_count += 1,
+            .CreateDirRight | .CreateDirLeft => plan.dir_create_count += 1,
+            .Conflict => plan.conflict_count += 1,
+            .Skip => plan.unchanged_count += 1,
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let val = bytes.to_f64()
+    let idx: u64 = 0
+    while val >= 1024.0 && idx < 4 {
+        val /= 1024.0
+        idx += 1
+    }
+    let out = ""
+    if idx == 0 {
+        out.push_u64(bytes)
+        out.push(" B")
+    } else {
+        out.push_f64(val, 1)
+        out.push(" ")
+        out.push(units[idx])
+    }
+    out
+}
+
+pub fn safe_nanos_from_secs_f32(x: f32) -> u64 {
+    if x <= 0.0 { 0 } else { x.to_u64() }
+}

@@ -1,0 +1,734 @@
+namespace fairsync.gui
+
+priv fn push_cmd(commands: Shared<Mutex<std.VecDeque<GuiCommand>>>, move cmd: GuiCommand) {
+    Shared.with_mutex(commands, { q => q.push_back(move cmd) })
+}
+
+priv fn drain_updates(updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>) -> Vec<GuiUpdate> {
+    Shared.with_mutex(updates, { q =>
+        let out: Vec<GuiUpdate> = []
+        while !q.is_empty() {
+            if q.pop_front() is .Some(u) {
+                out.push(move u)
+            }
+        }
+        out
+    })
+}
+
+priv fn ensure_gdrive_token(
+    ep: EndpointConfig,
+    mut tokens: Vec<(str, str)>,
+) -> () needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    if ep.kind != EndpointKind.GoogleDrive {
+        return ()
+    }
+    let acct0 = ep.gdrive_account.trim().clone()
+    let account = if acct0.is_empty() { "default".clone() } else { acct0 }
+    for t in tokens {
+        if t.0 == account {
+            return ()
+        }
+    }
+    let token = fairsync.core.gdrive_access_token_for(account.clone())?
+    tokens.push((account, token))
+}
+
+priv fn prepare_job(s: GuiState) -> GuiJobConfig needs { std.sys.Env, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    let job = s.job_config()
+    job.db_path = resolve_db_path(s.settings.custom_db_path)
+    let tokens: Vec<(str, str)> = []
+    for pair in s.pairs {
+        ensure_gdrive_token(pair.left, mut tokens)?
+        ensure_gdrive_token(pair.right, mut tokens)?
+    }
+    job.gdrive_tokens = move tokens
+    job
+}
+
+priv fn is_unchecked(s: GuiState, pair_idx: u64, rel_path: str) -> bool {
+    for u in s.unchecked_ops {
+        if u.pair_idx == pair_idx && u.rel_path == rel_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn toggle_unchecked(mut s: GuiState, pair_idx: u64, rel_path: str) {
+    for i in 0..s.unchecked_ops.len() {
+        if s.unchecked_ops[i].pair_idx == pair_idx && s.unchecked_ops[i].rel_path == rel_path {
+            try { let _ = s.unchecked_ops.remove(i)? } catch { std.NotFound { .. } => () }
+            return ()
+        }
+    }
+    s.unchecked_ops.push(UncheckedOp { pair_idx, rel_path: rel_path.clone() })
+}
+
+priv fn apply_profile(mut s: GuiState, idx: u64) {
+    if idx >= s.profiles.len() {
+        return ()
+    }
+    let p = s.profiles[idx].clone()
+    s.selected_profile = idx.to_i64()
+    let pairs_copy: Vec<FolderPairConfig> = []
+    for pair in p.pairs {
+        pairs_copy.push(pair.clone())
+    }
+    if pairs_copy.is_empty() {
+        pairs_copy.push(FolderPairConfig.default())
+    }
+    s.pairs = move pairs_copy
+    s.sync_mode = p.sync_mode
+    s.compare_mode = p.compare_mode
+    s.policy_kind = p.policy_kind
+    s.balanced_cpu_pct = p.balanced_cpu_pct
+    s.fixed_workers = p.fixed_workers
+    s.exclude_globs = p.exclude_globs.clone()
+    s.include_globs = p.include_globs.clone()
+    s.ignore_hidden = p.ignore_hidden
+    s.custom_pair_id = p.custom_pair_id.clone()
+    s.deletion_policy = p.deletion_policy
+    s.versioning_style = p.versioning_style
+    s.versioning_folder = p.versioning_folder.clone()
+    s.new_profile_name = p.name.clone()
+}
+
+priv fn pick_os_folder(seed: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, WindowControlSys } {
+    let slot = std.sys.Clock.now() ^ seed
+    let ok = WindowControlSys.fairsync_window_pick_folder(slot)
+    if ok == 0 {
+        return .None
+    }
+    let path = "/tmp/fairsync_pick_$slot.txt"
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn save_current_profile(mut s: GuiState) needs { std.sys.Fs, std.sys.Env } {
+    let trimmed = s.new_profile_name.trim().clone()
+    let name = if !trimmed.is_empty() {
+        trimmed
+    } else if s.selected_profile >= 0 && s.selected_profile.to_u64() < s.profiles.len() {
+        s.profiles[s.selected_profile.to_u64()].name.clone()
+    } else {
+        "Job ${s.profiles.len() + 1}"
+    }
+    let pairs_copy: Vec<FolderPairConfig> = []
+    for pair in s.pairs {
+        pairs_copy.push(pair.clone())
+    }
+    let profile = SyncJobProfile {
+        name: name.clone(),
+        pairs: pairs_copy,
+        sync_mode: s.sync_mode,
+        compare_mode: s.compare_mode,
+        policy_kind: s.policy_kind,
+        balanced_cpu_pct: s.balanced_cpu_pct,
+        fixed_workers: s.fixed_workers,
+        exclude_globs: s.exclude_globs.clone(),
+        include_globs: s.include_globs.clone(),
+        ignore_hidden: s.ignore_hidden,
+        custom_pair_id: s.custom_pair_id.clone(),
+        deletion_policy: s.deletion_policy,
+        versioning_style: s.versioning_style,
+        versioning_folder: s.versioning_folder.clone(),
+    }
+    if s.selected_profile >= 0 && s.selected_profile.to_u64() < s.profiles.len() {
+        s.profiles[s.selected_profile.to_u64()] = profile.clone()
+    } else {
+        s.profiles.push(profile.clone())
+        s.selected_profile = (s.profiles.len() - 1).to_i64()
+    }
+    save_profiles(s.profiles.clone())
+    s.new_profile_name = ""
+    s.push_log("Saved configuration '$name'")
+    s.status_message = "Saved configuration '$name'"
+}
+
+priv fn export_csv(s: GuiState) needs { std.sys.Fs } {
+    if s.display_ops.is_empty() {
+        return ()
+    }
+    let out = "pair_index,action,rel_path,left_size,right_size\n"
+    for d in s.display_ops {
+        out.push_u64(d.pair_idx)
+        out.push(",")
+        out.push(std.text.show(d.op.action))
+        out.push(",\"")
+        out.push(d.op.rel_path.replace("\"", "\"\""))
+        out.push("\",")
+        if d.op.left is .Some(l) { out.push_u64(l.size) } else { out.push("0") }
+        out.push(",")
+        if d.op.right is .Some(r) { out.push_u64(r.size) } else { out.push("0") }
+        out.push("\n")
+    }
+    let path = "fairsync_file_list.csv"
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(out))? } catch { _ => () }
+}
+
+priv fn export_json(s: GuiState) needs { std.sys.Fs } {
+    let exp = PlanExport { plans: s.pair_plans.clone(), telemetry: s.snapshot.clone() }
+    let json = std.json.encode_pretty<PlanExport>(exp)
+    let _ = try { std.sys.Fs.write("fairsync_plan.json", std.bytes.of_str(json))? } catch { _ => () }
+}
+
+priv fn export_ls_json(s: GuiState) needs { std.sys.Fs } {
+    if s.ls_entries.is_empty() {
+        return ()
+    }
+    let json = std.json.encode_pretty<Vec<fairsync.core.FileEntry>>(s.ls_entries.clone())
+    let _ = try { std.sys.Fs.write("fairsync_ls.json", std.bytes.of_str(json))? } catch { _ => () }
+}
+
+pub fn handle_gui(
+    mut s: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    commands: Shared<Mutex<std.VecDeque<GuiCommand>>>,
+    updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>,
+    live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>,
+    cancel_shared: Shared<Mutex<bool>>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, WindowControlSys } {
+    match move msg {
+        GuiMsg.Poll => {
+            poll_updates(mut s, commands, updates, live, mut cmds)
+        }
+        GuiMsg.Compare => {
+            if s.is_busy() {
+                return ()
+            }
+            let job_res: Result<GuiJobConfig, fairsync.core.FairSyncError> = try { .Ok(prepare_job(s)?) } catch { e => .Err(e) }
+            match job_res {
+                .Ok(job) => {
+                    push_cmd(commands, GuiCommand.Compare(GuiCompareRequest { job }))
+                    s.run_state = RunState.Scanning
+                    s.status_message = "Scanning ${s.pairs.len()} folder pair(s)..."
+                    s.pair_plans = []
+                    s.display_ops = []
+                    s.overview_folders = []
+                    s.selected_overview_prefix = ""
+                    s.unchecked_ops = []
+                    s.push_log("Compare started (${s.pairs.len()} pair(s))...")
+                    cmds.after(std.time.millis(100), GuiMsg.Poll)
+                }
+                .Err(e) => {
+                    s.run_state = RunState.Error
+                    s.status_message = "Error: ${std.text.show(e)}"
+                    s.push_log(s.status_message.clone())
+                }
+            }
+        }
+        GuiMsg.Sync => {
+            if s.is_busy() || s.pair_plans.is_empty() {
+                return ()
+            }
+            let job_res: Result<GuiJobConfig, fairsync.core.FairSyncError> = try { .Ok(prepare_job(s)?) } catch { e => .Err(e) }
+            let job = match job_res {
+                .Ok(j) => j,
+                .Err(e) => {
+                    s.run_state = RunState.Error
+                    s.status_message = "Error: ${std.text.show(e)}"
+                    s.push_log(s.status_message.clone())
+                    return ()
+                }
+            }
+            let plans: Vec<fairsync.core.SyncPlan> = []
+            let pidx = 0
+            while pidx < s.pair_plans.len() {
+                let plan = s.pair_plans[pidx].clone()
+                let oi = 0
+                while oi < plan.ops.len() {
+                    if is_unchecked(s, pidx, plan.ops[oi].rel_path) {
+                        plan.ops[oi].action = .Skip
+                        plan.ops[oi].bytes_to_transfer = 0
+                    }
+                    oi += 1
+                }
+                recompute_plan_counts(mut plan)
+                plans.push(move plan)
+                pidx += 1
+            }
+            Shared.with_mutex(cancel_shared, { x => x = false })
+            push_cmd(commands, GuiCommand.Sync(GuiSyncRequest { job, plans }))
+            s.run_state = RunState.Syncing
+            s.status_message = if s.dry_run { "Running Dry-Run..." } else { "Synchronizing..." }
+            let started_ns = std.sys.Clock.now()
+            s.run_started_ns = started_ns
+            s.last_sample_ns = 0
+            s.throughput_history = []
+            s.workers_history = []
+            s.target_history = []
+            s.snapshot = fairsync.core.TelemetrySnapshot {}
+            Shared.with_mutex(live, { cur => cur = fairsync.core.TelemetrySnapshot {} })
+            record_plot_sample(mut s, s.snapshot.clone(), started_ns)
+            s.push_log("Synchronization started...")
+            cmds.after(std.time.millis(100), GuiMsg.Poll)
+        }
+        GuiMsg.Stop => {
+            Shared.with_mutex(cancel_shared, { x => x = true })
+            s.run_state = RunState.Cancelled
+            s.status_message = "Cancelling active workers..."
+            s.push_log("Cancellation requested by user.")
+            cmds.after(std.time.millis(100), GuiMsg.Poll)
+        }
+        GuiMsg.SetBool(field, value) => {
+            match field {
+                BoolField.DryRun => s.dry_run = value,
+                BoolField.IgnoreHidden => s.ignore_hidden = value,
+                BoolField.IgnoreWorkspace => { s.settings.ignore_google_workspace_docs = value; save_settings(s.settings.clone()) },
+                BoolField.CleanupTemp => { s.settings.cleanup_temp_files = value; save_settings(s.settings.clone()) },
+                BoolField.DarkMode => { s.settings.dark_mode = value; save_settings(s.settings.clone()) },
+                BoolField.ShowConfig => s.show_config_panel = value,
+                BoolField.ShowOverview => s.show_overview_panel = value,
+                BoolField.ShowFolders => s.show_folders_panel = value,
+                BoolField.ShowViewFilter => s.show_view_filter_bar = value,
+                BoolField.ShowPlot => s.show_telemetry_plot = value,
+                BoolField.ShowLogs => s.show_logs = value,
+                BoolField.ShowFind => s.show_find_bar = value,
+            }
+        }
+        GuiMsg.SetText(id, value) => {
+            match id {
+                TextFieldId.Exclude => s.exclude_globs = value.clone(),
+                TextFieldId.Include => s.include_globs = value.clone(),
+                TextFieldId.PairId => s.custom_pair_id = value.clone(),
+                TextFieldId.VersionFolder => s.versioning_folder = value.clone(),
+                TextFieldId.BalancedPct => {
+                    let v = try { std.num.parse_f64(value.clone())? } catch { _ => s.balanced_cpu_pct.to_f64() }
+                    s.balanced_cpu_pct = v.to_f32()
+                }
+                TextFieldId.FixedWorkers => {
+                    let v = try { std.num.parse_u64(value.clone())? } catch { _ => s.fixed_workers }
+                    s.fixed_workers = if v < 1 { 1 } else { v }
+                }
+                TextFieldId.MtimeTolerance => {
+                    let v = try { std.num.parse_i64(value.clone())? } catch { _ => s.settings.mtime_tolerance_secs }
+                    s.settings.mtime_tolerance_secs = if v < 0 { 0 } else { v }
+                    save_settings(s.settings.clone())
+                }
+                TextFieldId.SmallThreshold => {
+                    let v = try { std.num.parse_u64(value.clone())? } catch { _ => s.settings.small_file_threshold_kib }
+                    s.settings.small_file_threshold_kib = if v < 1 { 1 } else { v }
+                    save_settings(s.settings.clone())
+                }
+                TextFieldId.MaxLargeWorkers => {
+                    let v = try { std.num.parse_u64(value.clone())? } catch { _ => s.settings.max_large_file_workers }
+                    s.settings.max_large_file_workers = if v < 1 { 1 } else { v }
+                    save_settings(s.settings.clone())
+                }
+                TextFieldId.DbPath => { s.settings.custom_db_path = value.clone(); save_settings(s.settings.clone()) },
+                TextFieldId.OAuthAccount => s.oauth_account = value.clone(),
+                TextFieldId.OAuthClientId => s.oauth_client_id = value.clone(),
+                TextFieldId.OAuthClientSecret => s.oauth_client_secret = value.clone(),
+                TextFieldId.NewProfileName => s.new_profile_name = value.clone(),
+                TextFieldId.Search => s.search_query = value.clone(),
+                TextFieldId.LsTarget => s.ls_target = value.clone(),
+            }
+        }
+        GuiMsg.SetPairText(field, idx, value) => {
+            if idx < s.pairs.len() {
+                match field {
+                    PairText.LeftLocal => s.pairs[idx].left.local_path = value.clone(),
+                    PairText.LeftAccount => s.pairs[idx].left.gdrive_account = value.clone(),
+                    PairText.LeftFolder => s.pairs[idx].left.gdrive_folder_id = value.clone(),
+                    PairText.RightLocal => s.pairs[idx].right.local_path = value.clone(),
+                    PairText.RightAccount => s.pairs[idx].right.gdrive_account = value.clone(),
+                    PairText.RightFolder => s.pairs[idx].right.gdrive_folder_id = value.clone(),
+                }
+            }
+        }
+        GuiMsg.SetPairKind { pair_idx, left, gdrive } => {
+            if pair_idx < s.pairs.len() {
+                let kind = if gdrive { EndpointKind.GoogleDrive } else { EndpointKind.Local }
+                if left {
+                    s.pairs[pair_idx].left.kind = kind
+                } else {
+                    s.pairs[pair_idx].right.kind = kind
+                }
+            }
+        }
+        GuiMsg.AddPair => s.pairs.push(FolderPairConfig.default()),
+        GuiMsg.RemovePair(idx) => {
+            if s.pairs.len() > 1 && idx < s.pairs.len() {
+                try { let _ = s.pairs.remove(idx)? } catch { std.NotFound { .. } => () }
+            }
+        }
+        GuiMsg.SwapPair(idx) => {
+            if idx < s.pairs.len() {
+                let tmp = s.pairs[idx].left.clone()
+                s.pairs[idx].left = s.pairs[idx].right.clone()
+                s.pairs[idx].right = tmp
+            }
+        }
+        GuiMsg.PickPairFolder { pair_idx, left } => {
+            if pair_idx < s.pairs.len() {
+                let seed = pair_idx * 2 + if left { 0 } else { 1 }
+                if pick_os_folder(seed) is .Some(folder) {
+                    if left {
+                        s.pairs[pair_idx].left.local_path = folder.clone()
+                    } else {
+                        s.pairs[pair_idx].right.local_path = folder.clone()
+                    }
+                    s.status_message = "Selected folder: $folder"
+                }
+            }
+        }
+        GuiMsg.PickVersionFolder => {
+            if pick_os_folder(100) is .Some(folder) {
+                s.versioning_folder = folder.clone()
+                s.status_message = "Selected versioning folder: $folder"
+            }
+        }
+        GuiMsg.PickLsFolder => {
+            if pick_os_folder(101) is .Some(folder) {
+                s.ls_target = folder.clone()
+                s.ls_status = "Selected: $folder"
+            }
+        }
+        GuiMsg.SetSyncMode(m) => s.sync_mode = m,
+        GuiMsg.SetCompareMode(m) => s.compare_mode = m,
+        GuiMsg.SetPolicy(p) => s.policy_kind = p,
+        GuiMsg.SetDeletion(p) => s.deletion_policy = p,
+        GuiMsg.SetVersionStyle(v) => s.versioning_style = v,
+        GuiMsg.SetPlanFilter(f) => s.plan_filter = f,
+        GuiMsg.ToggleRow(idx, path) => toggle_unchecked(mut s, idx, path),
+        GuiMsg.OverrideAction(idx, path, action) => {
+            let new_bytes: u64 = 0
+            let oi = 0
+            while oi < s.display_ops.len() {
+                if s.display_ops[oi].pair_idx == idx && s.display_ops[oi].op.rel_path == path {
+                    new_bytes = match action {
+                        .CopyToRight => if s.display_ops[oi].op.left is .Some(e) { e.size } else { 0 },
+                        .CopyToLeft => if s.display_ops[oi].op.right is .Some(e) { e.size } else { 0 },
+                        _ => 0,
+                    }
+                    s.display_ops[oi].op.action = action
+                    s.display_ops[oi].op.bytes_to_transfer = new_bytes
+                    break
+                }
+                oi += 1
+            }
+            if idx < s.pair_plans.len() {
+                let pi = 0
+                while pi < s.pair_plans[idx].ops.len() {
+                    if s.pair_plans[idx].ops[pi].rel_path == path {
+                        s.pair_plans[idx].ops[pi].action = action
+                        s.pair_plans[idx].ops[pi].bytes_to_transfer = new_bytes
+                        break
+                    }
+                    pi += 1
+                }
+                recompute_plan_counts(mut s.pair_plans[idx])
+            }
+        }
+        GuiMsg.SelectAll => s.unchecked_ops.clear(),
+        GuiMsg.DeselectAll => {
+            s.unchecked_ops.clear()
+            for d in s.display_ops {
+                if d.op.action != .Skip {
+                    s.unchecked_ops.push(UncheckedOp { pair_idx: d.pair_idx, rel_path: d.op.rel_path.clone() })
+                }
+            }
+        }
+        GuiMsg.ClearOverview => s.selected_overview_prefix = "",
+        GuiMsg.SelectOverview(path) => s.selected_overview_prefix = path.clone(),
+        GuiMsg.SelectProfile(idx) => apply_profile(mut s, idx),
+        GuiMsg.DeleteProfile(idx) => {
+            if idx < s.profiles.len() {
+                try { let _ = s.profiles.remove(idx)? } catch { std.NotFound { .. } => () }
+                if s.selected_profile.to_u64() == idx && s.selected_profile >= 0 {
+                    s.selected_profile = -1
+                }
+                save_profiles(s.profiles.clone())
+            }
+        }
+        GuiMsg.SaveProfile => save_current_profile(mut s),
+        GuiMsg.OpenModal(kind) => match kind {
+            ModalKind.CompareSettings => s.modals.show_cmp_settings = true,
+            ModalKind.FilterSettings => s.modals.show_filter_settings = true,
+            ModalKind.SyncSettings => s.modals.show_sync_settings = true,
+            ModalKind.Preferences => s.modals.show_preferences = true,
+            ModalKind.OAuth => s.modals.show_oauth = true,
+            ModalKind.Ls => s.modals.show_ls = true,
+            ModalKind.About => s.modals.show_about = true,
+        },
+        GuiMsg.CloseModal(kind) => match kind {
+            ModalKind.CompareSettings => s.modals.show_cmp_settings = false,
+            ModalKind.FilterSettings => s.modals.show_filter_settings = false,
+            ModalKind.SyncSettings => s.modals.show_sync_settings = false,
+            ModalKind.Preferences => s.modals.show_preferences = false,
+            ModalKind.OAuth => s.modals.show_oauth = false,
+            ModalKind.Ls => s.modals.show_ls = false,
+            ModalKind.About => s.modals.show_about = false,
+        },
+        GuiMsg.CloseAllModals => {
+            s.modals = ModalState {}
+        }
+        GuiMsg.ResetLayout => {
+            s.show_config_panel = true
+            s.show_overview_panel = true
+            s.show_folders_panel = true
+            s.show_view_filter_bar = true
+            s.show_telemetry_plot = true
+            s.show_logs = false
+            s.show_find_bar = false
+        }
+        GuiMsg.ResetJob => {
+            s.pairs = [FolderPairConfig.default()]
+            s.pair_plans = []
+            s.display_ops = []
+            s.overview_folders = []
+            s.unchecked_ops = []
+            s.selected_overview_prefix = ""
+            s.search_query = ""
+            s.status_message = "New job."
+            s.run_state = RunState.Idle
+            s.push_log("New job.")
+        }
+        GuiMsg.ToggleTheme => {
+            s.settings.dark_mode = !s.settings.dark_mode
+            save_settings(s.settings.clone())
+        }
+        GuiMsg.StartOAuth => {
+            if s.oauth_busy {
+                return ()
+            }
+            let cid = s.oauth_client_id.trim().clone()
+            let csec = s.oauth_client_secret.trim().clone()
+            let acct0 = s.oauth_account.trim().clone()
+            let account = if acct0.is_empty() { "default".clone() } else { acct0 }
+            let saved_creds: Result<fairsync.core.OAuthAppCredentials, fairsync.core.FairSyncError> = if !cid.is_empty() && !csec.is_empty() {
+                try {
+                    let c = fairsync.core.OAuthAppCredentials { client_id: cid.clone(), client_secret: csec.clone() }
+                    let _ = c.save_to_config_env()?
+                    .Ok(c)
+                } catch {
+                    e => .Err(e)
+                }
+            } else {
+                let loaded: Result<Option<fairsync.core.OAuthAppCredentials>, fairsync.core.FairSyncError> = try {
+                    .Ok(fairsync.core.OAuthAppCredentials.load_for_gdrive()?)
+                } catch {
+                    e => .Err(e)
+                }
+                match loaded {
+                    .Ok(v) => match v {
+                        .Some(c) => .Ok(c),
+                        .None => .Err(fairsync.core.FairSyncError.Auth { message: "Missing Google Drive OAuth credentials." }),
+                    },
+                    .Err(e) => .Err(e),
+                }
+            }
+            match saved_creds {
+                .Ok(creds) => {
+                    let token_path = fairsync.core.token_store_path(account.clone())
+                    push_cmd(commands, GuiCommand.Auth(GuiAuthRequest {
+                        account,
+                        client_id: creds.client_id.clone(),
+                        client_secret: creds.client_secret.clone(),
+                        have_client_id: true,
+                        have_client_secret: true,
+                        token_path,
+                    }))
+                    s.oauth_busy = true
+                    s.oauth_status = "Waiting for browser authorization on localhost..."
+                    s.oauth_url = ""
+                    cmds.after(std.time.millis(100), GuiMsg.Poll)
+                }
+                .Err(e) => {
+                    s.oauth_status = "Failed to load credentials: ${std.text.show(e)}"
+                }
+            }
+        }
+        GuiMsg.StartLs => {
+            let target = s.ls_target.trim().clone()
+            if target.is_empty() {
+                s.ls_status = "Enter a target path or gdrive:<folder>."
+                return ()
+            }
+            let token = if target.starts_with("gdrive:") {
+                let rest = target[7..].clone()
+                let (acc0, _folder) = parse_gdrive_target(rest)
+                let account = if acc0.is_empty() { "default".clone() } else { acc0 }
+                let tok: Result<str, fairsync.core.FairSyncError> = try { .Ok(fairsync.core.gdrive_access_token_for(account)?) } catch { e => .Err(e) }
+                match tok {
+                    .Ok(t) => t,
+                    .Err(e) => {
+                        s.ls_status = "Token error: ${std.text.show(e)}"
+                        return ()
+                    }
+                }
+            } else {
+                ""
+            }
+            push_cmd(commands, GuiCommand.Ls(GuiLsRequest {
+                target,
+                exclude_globs: s.exclude_globs.clone(),
+                include_globs: s.include_globs.clone(),
+                ignore_hidden: s.ignore_hidden,
+                ignore_google_workspace_docs: s.settings.ignore_google_workspace_docs,
+                gdrive_token: token,
+            }))
+            s.ls_busy = true
+            s.ls_status = "Listing..."
+            cmds.after(std.time.millis(100), GuiMsg.Poll)
+        }
+        GuiMsg.ExportCsv => {
+            export_csv(s)
+            s.status_message = "Exported CSV to fairsync_file_list.csv"
+            s.push_log(s.status_message.clone())
+        }
+        GuiMsg.ExportJson => {
+            export_json(s)
+            s.status_message = "Exported JSON to fairsync_plan.json"
+            s.push_log(s.status_message.clone())
+        }
+        GuiMsg.ExportLsJson => {
+            export_ls_json(s)
+            s.ls_status = "Exported JSON to fairsync_ls.json"
+        }
+        GuiMsg.ClearLogs => s.logs.clear(),
+        GuiMsg.Minimize => {
+            let _ = WindowControlSys.fairsync_window_minimize(s.window_handle)
+        }
+        GuiMsg.ToggleMaximize => {
+            let _ = WindowControlSys.fairsync_window_toggle_maximize(s.window_handle)
+        }
+        GuiMsg.Quit => cmds.quit(),
+    }
+}
+
+const PLOT_SAMPLE_CAP: u64 = 300
+
+priv fn record_plot_sample(mut s: GuiState, snap: fairsync.core.TelemetrySnapshot, now: u64) {
+    let t_sec = std.u64.saturating_sub(now, s.run_started_ns).to_f32() / 1_000_000_000.0
+    while s.throughput_history.len() >= PLOT_SAMPLE_CAP {
+        std.Vec.drop_front(mut s.throughput_history, 1)
+    }
+    while s.workers_history.len() >= PLOT_SAMPLE_CAP {
+        std.Vec.drop_front(mut s.workers_history, 1)
+    }
+    while s.target_history.len() >= PLOT_SAMPLE_CAP {
+        std.Vec.drop_front(mut s.target_history, 1)
+    }
+    s.throughput_history.push(PlotSample {
+        t_sec
+        value: (snap.throughput_bps.to_f64() / (1024.0 * 1024.0)).to_f32()
+    })
+    s.workers_history.push(PlotSample { t_sec, value: snap.active_workers.to_f32() })
+    s.target_history.push(PlotSample { t_sec, value: snap.target_workers.to_f32() })
+    s.last_sample_ns = now
+}
+
+priv fn poll_updates(
+    mut s: GuiState,
+    commands: Shared<Mutex<std.VecDeque<GuiCommand>>>,
+    updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>,
+    live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>,
+    mut cmds: ui.Cmds<GuiMsg>,
+) needs { std.sys.Clock } {
+    let list = drain_updates(updates)
+    for u in move list {
+        match move u {
+            .Plans { plans } => {
+                let display = build_display_ops(plans)
+                let overview = build_overview_tree(display)
+                s.pair_plans = plans
+                s.display_ops = move display
+                s.overview_folders = move overview
+                let copy_n: u64 = 0
+                let bytes_n: u64 = 0
+                let del_n: u64 = 0
+                let conf_n: u64 = 0
+                for p in s.pair_plans {
+                    copy_n += p.copy_to_right_count + p.copy_to_left_count
+                    bytes_n += p.total_bytes_to_transfer
+                    del_n += p.delete_right_count + p.delete_left_count
+                    conf_n += p.conflict_count
+                }
+                let msg = "Plan ready: $copy_n to copy (${format_bytes(bytes_n)}), $del_n to delete, $conf_n conflicts"
+                s.status_message = msg.clone()
+                s.push_log(msg)
+                s.run_state = RunState.PlanReady
+            }
+            .CompareFailed { message } => {
+                s.run_state = RunState.Error
+                s.status_message = "Error: $message"
+                s.push_log(s.status_message.clone())
+            }
+            .SyncFinished { snapshot } => {
+                s.snapshot = snapshot.clone()
+                Shared.with_mutex(live, { cur => cur = snapshot.clone() })
+                record_plot_sample(mut s, snapshot.clone(), std.sys.Clock.now())
+                let msg = "Done: ${snapshot.files_completed} files transferred (${format_bytes(snapshot.bytes_transferred)}), ${snapshot.files_failed} failed"
+                s.status_message = msg.clone()
+                s.push_log(msg)
+                s.run_state = RunState.Finished
+            }
+            .SyncFailed { message } => {
+                let snap = Shared.with_mutex(live, { cur => cur.clone() })
+                s.snapshot = snap.clone()
+                record_plot_sample(mut s, snap, std.sys.Clock.now())
+                s.run_state = RunState.Error
+                s.status_message = "Error: $message"
+                s.push_log(s.status_message.clone())
+            }
+            .SyncCancelled => {
+                let snap = Shared.with_mutex(live, { cur => cur.clone() })
+                s.snapshot = snap.clone()
+                record_plot_sample(mut s, snap, std.sys.Clock.now())
+                s.run_state = RunState.Cancelled
+                s.status_message = "Cancelled."
+                s.push_log("Synchronization cancelled.")
+            }
+            .Log { line } => s.push_log(line),
+            .AuthUrl { url } => {
+                s.oauth_url = url.clone()
+                s.oauth_status = "Waiting for browser authorization on localhost..."
+                s.push_log("OAuth URL ready.")
+            }
+            .AuthDone { ok, message } => {
+                s.oauth_busy = false
+                if ok {
+                    s.oauth_status = message.clone()
+                    s.push_log(message.clone())
+                } else {
+                    s.oauth_status = "Auth error: $message"
+                    s.push_log("Auth error: $message")
+                }
+            }
+            .LsDone { ok, entries, message } => {
+                s.ls_busy = false
+                if ok {
+                    let n = entries.len()
+                    s.ls_entries = entries
+                    s.ls_status = "Listed $n entries."
+                } else {
+                    s.ls_entries = []
+                    s.ls_status = "List error: $message"
+                }
+            }
+        }
+    }
+
+    if s.run_state == RunState.Syncing {
+        let snap = Shared.with_mutex(live, { cur => cur.clone() })
+        s.snapshot = snap.clone()
+        let now = std.sys.Clock.now()
+        let should = s.last_sample_ns == 0 || std.u64.saturating_sub(now, s.last_sample_ns) >= 100_000_000
+        if should {
+            record_plot_sample(mut s, snap, now)
+        }
+    }
+
+    if s.is_busy() || s.oauth_busy || s.ls_busy {
+        cmds.after(std.time.millis(100), GuiMsg.Poll)
+    }
+}

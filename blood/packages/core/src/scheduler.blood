@@ -1,0 +1,467 @@
+namespace fairsync.core
+
+/// Policy controlling how aggressively FairSync scales active workers.
+@derive(Copy, Show)
+pub enum ResourcePolicy {
+    AutoMax
+    Balanced { max_cpu_pct: f32 }
+    Fixed { workers: u64 }
+}
+
+/// Configuration for the adaptive worker controller.
+pub struct SchedulerConfig {
+    pub policy: ResourcePolicy
+    pub min_workers: u64
+    pub max_workers: u64
+    pub initial_workers: u64
+    pub tick_interval_ns: u64
+    pub small_file_threshold_bytes: u64
+    pub max_large_file_workers: u64
+}
+
+pub fn SchedulerConfig.default() -> SchedulerConfig needs { std.os.Libc } {
+    let cores = std.os.cpu_count()
+    let c = if cores == 0 { 4 } else { cores }
+    let max_raw = c * 4
+    let max_workers = if max_raw < 4 { 4 } else if max_raw > 64 { 64 } else { max_raw }
+    let init_raw = if c < 2 { 2 } else if c > 8 { 8 } else { c }
+    let large_raw = if c < 2 { 2 } else if c > 4 { 4 } else { c }
+    SchedulerConfig {
+        policy: ResourcePolicy.AutoMax,
+        min_workers: 1,
+        max_workers,
+        initial_workers: init_raw,
+        tick_interval_ns: 300_000_000,
+        small_file_threshold_bytes: 1024 * 1024,
+        max_large_file_workers: large_raw,
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub struct GateState {
+    active: u64
+    target: u64
+    max_workers: u64
+}
+
+/// Dynamic concurrency gate that allows resizing the active worker limit at runtime.
+pub struct AdaptiveGate {
+    state: Shared<Mutex<GateState>>
+    metrics: SyncMetrics
+}
+
+pub fn AdaptiveGate.new(initial: u64, max_workers: u64, move metrics: SyncMetrics) -> AdaptiveGate {
+    let maxw = if max_workers == 0 { 1 } else { max_workers }
+    let init = if initial < 1 { 1 } else if initial > maxw { maxw } else { initial }
+    let gate = AdaptiveGate {
+        state: Shared.new_mutex<GateState>(GateState { active: 0, target: init, max_workers: maxw }),
+        metrics,
+    }
+    SyncMetrics.set_workers_stats(gate.metrics, init, maxw, 0)
+    gate
+}
+
+pub fn AdaptiveGate.share(g: AdaptiveGate) -> AdaptiveGate {
+    AdaptiveGate { state: g.state.share(), metrics: g.metrics.share() }
+}
+
+pub fn AdaptiveGate.release(move g: AdaptiveGate) {
+    SyncMetrics.release(move g.metrics)
+    Shared.release_mutex(move g.state)
+}
+
+pub fn AdaptiveGate.target_workers(g: AdaptiveGate) -> u64 {
+    Shared.with_mutex(g.state, { s => s.target })
+}
+
+pub fn AdaptiveGate.active_workers(g: AdaptiveGate) -> u64 {
+    Shared.with_mutex(g.state, { s => s.active })
+}
+
+pub fn AdaptiveGate.set_target(g: AdaptiveGate, new_target: u64) {
+    let clamped = Shared.with_mutex(g.state, { s =>
+        let t = if new_target < 1 { 1 } else if new_target > s.max_workers { s.max_workers } else { new_target }
+        s.target = t
+        t
+    })
+    SyncMetrics.set_target(g.metrics, clamped)
+    Shared.with_mutex(g.state, { s =>
+        SyncMetrics.set_workers_stats(g.metrics, s.target, s.max_workers, s.active)
+    })
+}
+
+/// Blocks until a worker slot is available or cancellation fires. Returns true when acquired.
+pub fn AdaptiveGate.acquire(g: AdaptiveGate, cancel: CancelFlag) -> bool needs { std.sys.Clock } {
+    loop {
+        if cancel.is_cancelled() {
+            return false
+        }
+        let acquired = Shared.with_mutex(g.state, { s =>
+            if s.active < s.target {
+                s.active += 1
+                true
+            } else {
+                false
+            }
+        })
+        if acquired {
+            Shared.with_mutex(g.state, { s =>
+                SyncMetrics.set_workers_stats(g.metrics, s.target, s.max_workers, s.active)
+            })
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+pub fn AdaptiveGate.release_permit(g: AdaptiveGate) {
+    Shared.with_mutex(g.state, { s =>
+        s.active = std.u64.saturating_sub(s.active, 1)
+        SyncMetrics.set_workers_stats(g.metrics, s.target, s.max_workers, s.active)
+    })
+}
+
+/// Pure AIMD / hill-climbing decision state.
+pub struct AimdState {
+    pub current_target: u64
+    pub min_workers: u64
+    pub max_workers: u64
+    pub prev_throughput_bps: u64
+    pub cooldown_ticks: u8
+    pub last_direction_up: bool
+    pub plateau_ticks: u8
+    pub last_up_from: u64
+}
+
+pub fn AimdState.new(initial: u64, min_workers: u64, max_workers: u64) -> AimdState {
+    let minw = if min_workers < 1 { 1 } else { min_workers }
+    let maxw = if max_workers < minw { minw } else { max_workers }
+    let init = if initial < minw { minw } else if initial > maxw { maxw } else { initial }
+    AimdState {
+        current_target: init,
+        min_workers: minw,
+        max_workers: maxw,
+        prev_throughput_bps: 0,
+        cooldown_ticks: 0,
+        last_direction_up: false,
+        plateau_ticks: 0,
+        last_up_from: init,
+    }
+}
+
+/// Evaluates one control tick and returns Some((new_target, reason)) if adjusted.
+pub fn AimdState.step(
+    mut a: AimdState,
+    policy: ResourcePolicy,
+    throughput_bps: u64,
+    rate_limit_delta: u64,
+    cpu_usage_pct: f32,
+    pending_tasks: u64,
+) -> Option<(u64, str)> {
+    if policy is .Fixed { workers } {
+        let clamped = if workers < a.min_workers { a.min_workers } else if workers > a.max_workers { a.max_workers } else { workers }
+        if clamped != a.current_target {
+            a.current_target = clamped
+            return .Some((clamped, "fixed policy"))
+        }
+        return .None
+    }
+
+    // 1. Immediate multiplicative backoff on remote rate limits.
+    if rate_limit_delta > 0 {
+        let next = a.current_target * 3 / 4
+        let bounded = if next < a.min_workers { a.min_workers } else { next }
+        a.cooldown_ticks = 3
+        a.last_direction_up = false
+        a.plateau_ticks = 0
+        a.prev_throughput_bps = throughput_bps
+        if bounded != a.current_target {
+            a.current_target = bounded
+            return .Some((bounded, "rate-limit backoff"))
+        }
+        return .None
+    }
+
+    if a.cooldown_ticks > 0 {
+        a.cooldown_ticks -= 1
+        a.prev_throughput_bps = throughput_bps
+        return .None
+    }
+
+    // 2. Respect CPU ceiling in Balanced mode.
+    if policy is .Balanced { max_cpu_pct } && cpu_usage_pct > max_cpu_pct && a.current_target > a.min_workers {
+        let next = a.current_target - 1
+        a.current_target = next
+        a.last_direction_up = false
+        a.plateau_ticks = 0
+        a.prev_throughput_bps = throughput_bps
+        return .Some((next, "cpu ceiling reached"))
+    }
+
+    // 3. Hill-climbing: if scaling up caused a >20% throughput drop, back off.
+    if a.last_direction_up
+        && a.prev_throughput_bps > 0
+        && throughput_bps < (a.prev_throughput_bps * 4) / 5
+        && a.current_target > a.min_workers
+    {
+        let step_down = if a.current_target / 4 < 1 { 1 } else { a.current_target / 4 }
+        let sub = std.u64.saturating_sub(a.current_target, step_down)
+        let next = if sub < a.min_workers { a.min_workers } else { sub }
+        a.cooldown_ticks = 2
+        a.last_direction_up = false
+        a.plateau_ticks = 0
+        a.prev_throughput_bps = throughput_bps
+        if next != a.current_target {
+            a.current_target = next
+            return .Some((next, "contention/thrashing backoff"))
+        }
+        return .None
+    }
+
+    // 3b. Destination backpressure: if adding a worker did not improve throughput
+    // (within 5%), do not keep cluttering a slow device with more concurrent
+    // writes. After two flat ticks, undo the unproductive increase and cool down.
+    if a.last_direction_up
+        && a.prev_throughput_bps > 0
+        && a.current_target > a.min_workers
+    {
+        let gain = a.prev_throughput_bps / 20
+        if throughput_bps <= a.prev_throughput_bps + gain {
+            a.plateau_ticks += 1
+            if a.plateau_ticks >= 2 {
+                let fallback = std.u64.saturating_sub(a.current_target, 1)
+                let next = if a.last_up_from >= a.min_workers && a.last_up_from < a.current_target {
+                    a.last_up_from
+                } else if fallback < a.min_workers {
+                    a.min_workers
+                } else {
+                    fallback
+                }
+                a.current_target = next
+                a.cooldown_ticks = 2
+                a.last_direction_up = false
+                a.plateau_ticks = 0
+                a.prev_throughput_bps = throughput_bps
+                return .Some((next, "throughput plateau backoff"))
+            }
+            a.prev_throughput_bps = throughput_bps
+            return .None
+        }
+        a.plateau_ticks = 0
+    }
+
+    // 4. Scale up while work remains and we haven't hit max_workers.
+    // Never scale up while no bytes/operations are moving: on a stalled or very
+    // slow destination, adding workers only increases in-flight temp files/IO.
+    if pending_tasks > a.current_target && a.current_target < a.max_workers && throughput_bps > 0 {
+        let headroom = match policy {
+            ResourcePolicy.Balanced { max_cpu_pct } => cpu_usage_pct < max_cpu_pct - 5.0,
+            ResourcePolicy.AutoMax => cpu_usage_pct < 95.0,
+            ResourcePolicy.Fixed { .. } => false,
+        }
+        if headroom {
+            let step = if throughput_bps >= a.prev_throughput_bps && a.current_target >= 4 { 2 } else { 1 }
+            let raw = a.current_target + step
+            let next = if raw > a.max_workers { a.max_workers } else { raw }
+            if next != a.current_target {
+                a.last_up_from = a.current_target
+                a.last_direction_up = true
+                a.plateau_ticks = 0
+                a.prev_throughput_bps = throughput_bps
+                a.current_target = next
+                return .Some((next, "scaling up for throughput"))
+            }
+        }
+    }
+
+    a.prev_throughput_bps = throughput_bps
+    .None
+}
+
+/// Reads (idle_ticks, total_ticks) from /proc/stat on Linux.
+priv fn read_cpu_times() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    let txt = try { std.sys.Fs.read_text("/proc/stat")? } catch { _ => return .None }
+    let line = txt.lines().get(0) ?? return .None
+    let parts = line.split_whitespace()
+    if parts.len() < 5 {
+        return .None
+    }
+    let total = 0
+    let idle = 0
+    let i = 1
+    while i < parts.len() && i <= 8 {
+        let v = std.num.parse_u64(parts[i]) ?? 0
+        total += v
+        if i == 4 || i == 5 {
+            idle += v
+        }
+        i += 1
+    }
+    .Some((idle, total))
+}
+
+/// Background adaptive controller loop. Cancels when cancel is set.
+pub fn run_controller(
+    config: SchedulerConfig,
+    gate: AdaptiveGate,
+    metrics: SyncMetrics,
+    pending: Shared<Mutex<u64>>,
+    events: EventBus,
+    cancel: CancelFlag,
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let initial = match config.policy {
+        ResourcePolicy.Fixed { workers } => clamp_workers(workers, config.min_workers, config.max_workers),
+        _ => clamp_workers(config.initial_workers, config.min_workers, config.max_workers),
+    }
+    AdaptiveGate.set_target(gate, initial)
+    let aimd = AimdState.new(initial, config.min_workers, config.max_workers)
+    let last_bytes = SyncMetrics.bytes_transferred(metrics)
+    let last_files = SyncMetrics.files_completed(metrics)
+    let last_rl = SyncMetrics.rate_limit_hits(metrics)
+    let last_ns = std.sys.Clock.now()
+    let prev_cpu = read_cpu_times()
+    let last_idle = match prev_cpu { .Some(v) => v.0, .None => 0 }
+    let last_total = match prev_cpu { .Some(v) => v.1, .None => 0 }
+    let cpu_pct: f32 = 0.0
+    let has_cpu = prev_cpu is .Some(_)
+    let stall_ticks: u64 = 0
+    while !cancel.is_cancelled() {
+        sleep_tick(config.tick_interval_ns, cancel)
+        if cancel.is_cancelled() {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let dt_ns = std.u64.saturating_sub(now_ns, last_ns)
+        let dt_s = dt_ns.to_f64() / 1_000_000_000.0
+        let dt = if dt_s < 0.001 { 0.001 } else { dt_s }
+        last_ns = now_ns
+
+        let cur_bytes = SyncMetrics.bytes_transferred(metrics)
+        let cur_files = SyncMetrics.files_completed(metrics)
+        let cur_rl = SyncMetrics.rate_limit_hits(metrics)
+        let db = std.u64.saturating_sub(cur_bytes, last_bytes)
+        let df = std.u64.saturating_sub(cur_files, last_files)
+        let drl = std.u64.saturating_sub(cur_rl, last_rl)
+        let bps = (db.to_f64() / dt).to_u64()
+        let ops = (df.to_f64() / dt).to_u64()
+        last_bytes = cur_bytes
+        last_files = cur_files
+        last_rl = cur_rl
+
+        let cur_cpu = read_cpu_times()
+        if cur_cpu is .Some(v) {
+            let d_idle = std.u64.saturating_sub(v.0, last_idle)
+            let d_total = std.u64.saturating_sub(v.1, last_total)
+            if d_total > 0 {
+                let busy = std.u64.saturating_sub(d_total, d_idle)
+                cpu_pct = (busy.to_f64() * 100.0 / d_total.to_f64()).to_f32()
+            }
+            last_idle = v.0
+            last_total = v.1
+        } else if !has_cpu {
+            cpu_pct = 0.0
+        }
+
+        SyncMetrics.set_throughput(metrics, bps, ops)
+        SyncMetrics.set_cpu(metrics, cpu_pct)
+
+        let pending_n = Shared.with_mutex(pending, { p => p })
+        // Destination stall detector: pending work exists but no bytes moved for
+        // ~3 seconds. Back off one worker at a time instead of piling more writes
+        // onto a blocked/slow device. Existing blocked syscalls finish naturally.
+        if pending_n > 0 && db == 0 && aimd.current_target > aimd.min_workers {
+            stall_ticks += 1
+            if stall_ticks >= 10 {
+                stall_ticks = 0
+                let old_target = aimd.current_target
+                let next = if old_target > 1 { old_target - 1 } else { 1 }
+                aimd.current_target = next
+                aimd.cooldown_ticks = 2
+                aimd.last_direction_up = false
+                aimd.plateau_ticks = 0
+                AdaptiveGate.set_target(gate, next)
+                EventBus.emit(events, SyncEvent.WorkerPoolAdjusted {
+                    previous: old_target,
+                    new_target: next,
+                    reason: "destination stall backoff",
+                })
+            }
+        } else {
+            stall_ticks = 0
+        }
+        let prev_target = aimd.current_target
+        let adj = aimd.step(config.policy, bps, drl, cpu_pct, pending_n)
+        if adj is .Some(v) {
+            let new_target = v.0
+            AdaptiveGate.set_target(gate, new_target)
+            EventBus.emit(events, SyncEvent.WorkerPoolAdjusted { previous: prev_target, new_target, reason: v.1.clone() })
+        }
+    }
+}
+
+priv fn sleep_tick(total_ns: u64, cancel: CancelFlag) needs { std.sys.Clock } {
+    let remaining = total_ns
+    let slice_ns: u64 = 5_000_000
+    while remaining > 0 && !cancel.is_cancelled() {
+        let step = if remaining > slice_ns { slice_ns } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(step))
+        remaining -= step
+    }
+}
+
+priv fn clamp_workers(x: u64, minw: u64, maxw: u64) -> u64 {
+    let lo = if minw < 1 { 1 } else { minw }
+    let hi = if maxw < lo { lo } else { maxw }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+test "aimd scales up and backs off on thrashing or rate limit" {
+    let a = AimdState.new(2, 1, 16)
+    let adj = a.step(ResourcePolicy.AutoMax, 50_000_000, 0, 30.0, 20)
+    assert adj is .Some(v) && v.0 == 3
+    let adj2 = a.step(ResourcePolicy.AutoMax, 20_000_000, 0, 40.0, 20)
+    assert adj2 is .Some(v) && v.0 == 2
+    assert a.step(ResourcePolicy.AutoMax, 25_000_000, 0, 40.0, 20) is .None
+    a.current_target = 8
+    let adj3 = a.step(ResourcePolicy.AutoMax, 25_000_000, 2, 40.0, 20)
+    assert adj3 is .Some(v) && v.0 == 6
+}
+
+test "aimd backs off on a throughput plateau and never scales from zero" {
+    let a = AimdState.new(4, 1, 16)
+    let up = a.step(ResourcePolicy.AutoMax, 10_000_000, 0, 10.0, 50)
+    assert up is .Some(v) && v.0 == 6 && v.1 == "scaling up for throughput"
+    // Same throughput after adding workers: hold for one tick...
+    assert a.step(ResourcePolicy.AutoMax, 10_000_000, 0, 10.0, 50) is .None
+    // ...then undo the unproductive increase.
+    let back = a.step(ResourcePolicy.AutoMax, 10_000_000, 0, 10.0, 50)
+    assert back is .Some(v) && v.0 == 4 && v.1.contains("plateau")
+
+    let stalled = AimdState.new(4, 1, 16)
+    assert stalled.step(ResourcePolicy.AutoMax, 0, 0, 10.0, 50) is .None
+    assert stalled.current_target == 4
+}
+
+test "gate respects dynamic resize" {
+    let m = SyncMetrics.new()
+    let gate = AdaptiveGate.new(1, 4, m.share())
+    let cancel = CancelFlag.new()
+    provide { std.sys.Clock.Fixed } {
+        assert gate.acquire(cancel)
+    }
+    assert gate.active_workers() == 1
+    gate.set_target(2)
+    provide { std.sys.Clock.Fixed } {
+        assert gate.acquire(cancel)
+    }
+    assert gate.active_workers() == 2
+    gate.release_permit()
+    gate.release_permit()
+    assert gate.active_workers() == 0
+    AdaptiveGate.release(move gate)
+    cancel.release()
+    SyncMetrics.release(move m)
+}

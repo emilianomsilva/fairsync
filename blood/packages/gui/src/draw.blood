@@ -1,0 +1,878 @@
+namespace fairsync.gui
+
+priv fn compare_mode_label(m: fairsync.core.CompareMode) -> str {
+    match m {
+        .TimeAndSize => "Time & Size (F6)"
+        .SizeOnly => "Size Only (F6)"
+        .ContentHash => "SHA-256 (F6)"
+    }
+}
+
+priv fn sync_mode_label(m: fairsync.core.SyncMode) -> str {
+    match m {
+        .Mirror => "Mirror (F8)"
+        .Update => "Update (F8)"
+        .Copy => "Copy (F8)"
+        .TwoWay => "Two-Way (F8)"
+    }
+}
+
+priv fn action_meta(a: fairsync.core.SyncAction, pal: Palette) -> (Icon, str, ui.Color) {
+    match a {
+        .CopyToRight => (Icon.ArrowRight, "Copy L->R", pal.copy_right)
+        .CopyToLeft => (Icon.ArrowLeft, "Copy R->L", pal.copy_left)
+        .CreateDirRight => (Icon.FolderPlus, "Mkdir R", pal.mkdir_right)
+        .CreateDirLeft => (Icon.FolderPlus, "Mkdir L", pal.mkdir_left)
+        .DeleteRight => (Icon.Trash, "Delete R", pal.delete)
+        .DeleteLeft => (Icon.Trash, "Delete L", pal.delete)
+        .Conflict => (Icon.Warning, "Conflict", pal.conflict)
+        .Skip => (Icon.Equal, "Equal", pal.unchanged)
+    }
+}
+
+priv fn next_override(cur: fairsync.core.SyncAction, has_left: bool, has_right: bool) -> fairsync.core.SyncAction {
+    if has_left && has_right {
+        if cur == .CopyToRight { return .CopyToLeft }
+        if cur == .CopyToLeft { return .Skip }
+        return .CopyToRight
+    }
+    if has_left {
+        return if cur == .CopyToRight { .Skip } else { .CopyToRight }
+    }
+    if has_right {
+        return if cur == .CopyToLeft { .Skip } else { .CopyToLeft }
+    }
+    .Skip
+}
+
+priv fn endpoint_badges(
+    mut v: ui.View<GuiMsg>,
+    idx: u64,
+    left: bool,
+    ep: EndpointConfig,
+    txt: ui.StyleId,
+    muted: ui.StyleId,
+    btn_st: ui.StyleId,
+    active_st: ui.StyleId,
+    pal: Palette,
+) {
+    let title = if left { "Left #${idx + 1}" } else { "Right #${idx + 1}" }
+    let ep_icon = if ep.kind == EndpointKind.Local { Icon.Local } else { Icon.Drive }
+    v.row("ep_head", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+        icon_label(mut v, "ep_ic", ep_icon, title, pal.text)
+        let l_is_active = ep.kind == EndpointKind.Local
+        icon_btn(
+            mut v,
+            "kind_local",
+            Icon.Local,
+            "Local",
+            if l_is_active { active_st } else { btn_st },
+            if l_is_active { pal.active_fg } else { pal.text },
+            GuiMsg.SetPairKind { pair_idx: idx, left, gdrive: false },
+        )
+        icon_btn(
+            mut v,
+            "kind_gdrive",
+            Icon.Drive,
+            "Drive",
+            if !l_is_active { active_st } else { btn_st },
+            if !l_is_active { pal.active_fg } else { pal.text },
+            GuiMsg.SetPairKind { pair_idx: idx, left, gdrive: true },
+        )
+    })
+    if ep.kind == EndpointKind.Local {
+        v.row("ep_local", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+            if left {
+                v.field("ep_path", "Folder path", ep.local_path, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.LeftLocal, idx, move value) })
+            } else {
+                v.field("ep_path", "Folder path", ep.local_path, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.RightLocal, idx, move value) })
+            }
+            icon_btn(mut v, "ep_pick", Icon.FolderOpen, "Browse...", btn_st, pal.text, GuiMsg.PickPairFolder { pair_idx: idx, left })
+        })
+    } else {
+        v.row("ep_drive", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+            v.label_styled("Acct", muted)
+            if left {
+                v.field("ep_acct", "Account", ep.gdrive_account, ui.FieldSpec { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.LeftAccount, idx, move value) })
+            } else {
+                v.field("ep_acct", "Account", ep.gdrive_account, ui.FieldSpec { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.RightAccount, idx, move value) })
+            }
+            v.label_styled("Folder", muted)
+            if left {
+                v.field("ep_folder", "Folder ID", ep.gdrive_folder_id, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.LeftFolder, idx, move value) })
+            } else {
+                v.field("ep_folder", "Folder ID", ep.gdrive_folder_id, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetPairText(PairText.RightFolder, idx, move value) })
+            }
+        })
+    }
+    let _ = txt
+}
+
+priv fn render_pair(
+    mut v: ui.View<GuiMsg>,
+    idx: u64,
+    pair: FolderPairConfig,
+    count: u64,
+    txt: ui.StyleId,
+    muted: ui.StyleId,
+    card: ui.StyleId,
+    btn_st: ui.StyleId,
+    active_st: ui.StyleId,
+    pal: Palette,
+) {
+    v.row("pair_row_$idx", ui.Box { gap: 6.0, align: .Center, w: .Fill, h: .Hug }, |mut v| {
+        v.col("ep_l_$idx", ui.Box { style: card, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            endpoint_badges(mut v, idx, true, pair.left, txt, muted, btn_st, active_st, pal)
+        })
+        v.col("pair_ctrl_$idx", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            icon_only_btn(mut v, "swap_$idx", Icon.Swap, btn_st, pal.text, GuiMsg.SwapPair(idx))
+            if count > 1 {
+                icon_only_btn(mut v, "rm_$idx", Icon.Close, btn_st, pal.delete, GuiMsg.RemovePair(idx))
+            }
+        })
+        v.col("ep_r_$idx", ui.Box { style: card, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            endpoint_badges(mut v, idx, false, pair.right, txt, muted, btn_st, active_st, pal)
+        })
+    })
+}
+
+priv fn paint_series(
+    mut c: ui.canvas.Ctx,
+    samples: Vec<PlotSample>,
+    max_t: f32,
+    max_y: f32,
+    color: ui.Color,
+    w: f32,
+    h: f32,
+) {
+    let n = samples.len()
+    if n < 2 || max_t <= 0.0 || max_y <= 0.0 {
+        return ()
+    }
+    let step = if n > 80 { (n / 80) + 1 } else { 1 }
+    let st = ui.canvas.StrokeStyle { ink: color, width: 1.6 }
+    let i = step
+    while i < n {
+        let a = samples[i - step]
+        let b = samples[i]
+        let xa = (a.t_sec / max_t) * (w - 8.0) + 4.0
+        let xb = (b.t_sec / max_t) * (w - 8.0) + 4.0
+        let ya = h - (std.f32.clamp(a.value, 0.0, max_y) / max_y) * (h - 8.0) - 4.0
+        let yb = h - (std.f32.clamp(b.value, 0.0, max_y) / max_y) * (h - 8.0) - 4.0
+        c.line(ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), st)
+        i += step
+    }
+}
+
+pub fn draw_app(s: GuiState, mut v: ui.View<GuiMsg>, live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>) {
+    let pal = Palette.from_dark(s.settings.dark_mode)
+    let tok = if s.settings.dark_mode { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+
+    let txt = v.style(ui.Style { color: .Some(pal.text) })
+    let muted = v.style(ui.Style { color: .Some(pal.muted) })
+    let heading = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg), pad: ui.Insets.all(8.0) })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(8.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.btn_bg)
+        color: .Some(pal.text)
+        border_w: 1.0
+        border: .Some(pal.btn_border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(pal.primary_bg)
+        color: .Some(pal.primary_fg)
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let sync_st = v.style(ui.Style {
+        bg: .Some(pal.sync_bg)
+        color: .Some(pal.sync_fg)
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let danger_st = v.style(ui.Style {
+        bg: .Some(pal.danger_bg)
+        color: .Some(pal.danger_fg)
+        radius: 5.0
+        pad: ui.Insets.xy(9.0, 5.0)
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(pal.active_bg)
+        color: .Some(pal.active_fg)
+        border_w: 1.0
+        border: .Some(pal.active_border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let snap = Shared.with_mutex(live, { cur => cur.clone() })
+    let busy = s.is_busy()
+
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+        v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, GuiMsg.Compare)
+        v.key(ui.KeyIn.F { n: 6 }, ui.Mods {}, GuiMsg.OpenModal(ModalKind.CompareSettings))
+        v.key(ui.KeyIn.F { n: 7 }, ui.Mods {}, GuiMsg.OpenModal(ModalKind.FilterSettings))
+        v.key(ui.KeyIn.F { n: 8 }, ui.Mods {}, GuiMsg.OpenModal(ModalKind.SyncSettings))
+        v.key(ui.KeyIn.F { n: 9 }, ui.Mods {}, GuiMsg.Sync)
+        v.key(ui.KeyIn.F { n: 4 }, ui.Mods {}, GuiMsg.SetBool(BoolField.ShowLogs, !s.show_logs))
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, GuiMsg.ResetJob)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, GuiMsg.SaveProfile)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, GuiMsg.SetBool(BoolField.ShowFind, !s.show_find_bar))
+        v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, GuiMsg.OpenModal(ModalKind.Preferences))
+
+        // Window Title Bar with Minimize / Maximize / Close controls
+        v.row("titlebar", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let _ = heading
+            icon_label(mut v, "brand", Icon.Sync, "FairSync", pal.text)
+            v.label_styled("Multi-Threaded Sync & Backup", muted)
+            v.row("tb_spacer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }, |mut _v| {})
+            icon_only_btn(mut v, "win_min", Icon.Minimize, btn_st, pal.text, GuiMsg.Minimize)
+            icon_only_btn(mut v, "win_max", Icon.Maximize, btn_st, pal.text, GuiMsg.ToggleMaximize)
+            icon_only_btn(mut v, "win_close", Icon.Close, danger_st, pal.danger_fg, GuiMsg.Quit)
+        })
+
+        // Primary Actions Toolbar
+        v.row("toolbar", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            icon_btn(mut v, "btn_compare", Icon.Compare, "Compare (F5)", primary_st, pal.primary_fg, GuiMsg.Compare)
+            icon_btn(mut v, "btn_cmp", Icon.Scale, compare_mode_label(s.compare_mode), btn_st, pal.text, GuiMsg.OpenModal(ModalKind.CompareSettings))
+            icon_btn(mut v, "btn_filter", Icon.Filter, "Filter (F7)", btn_st, pal.text, GuiMsg.OpenModal(ModalKind.FilterSettings))
+            icon_btn(mut v, "btn_syncmode", Icon.Sliders, sync_mode_label(s.sync_mode), btn_st, pal.text, GuiMsg.OpenModal(ModalKind.SyncSettings))
+            icon_btn(mut v, "btn_sync", Icon.Sync, "Synchronize (F9)", sync_st, pal.sync_fg, GuiMsg.Sync)
+            icon_btn(
+                mut v,
+                "btn_stop",
+                Icon.Stop,
+                "Stop",
+                if busy { danger_st } else { btn_st },
+                if busy { pal.danger_fg } else { pal.muted },
+                GuiMsg.Stop,
+            )
+            v.toggle_on("toggle_dry", "Dry Run", s.dry_run, { b => GuiMsg.SetBool(BoolField.DryRun, b) })
+            let workers_lbl = match s.policy_kind {
+                PolicyKind.AutoMax => "Workers: Auto".clone(),
+                PolicyKind.Balanced => "Workers: ${s.balanced_cpu_pct}%".clone(),
+                PolicyKind.Fixed => "Workers: ${s.fixed_workers}".clone(),
+            }
+            icon_btn(mut v, "btn_workers", Icon.Workers, workers_lbl, btn_st, pal.text, GuiMsg.OpenModal(ModalKind.SyncSettings))
+            v.row("tb_gap", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }, |mut _v| {})
+            icon_btn(mut v, "btn_ls", Icon.FolderOpen, "Browse", btn_st, pal.text, GuiMsg.OpenModal(ModalKind.Ls))
+            icon_btn(mut v, "btn_find", Icon.Search, "Find (Ctrl+F)", if s.show_find_bar { active_st } else { btn_st }, if s.show_find_bar { pal.active_fg } else { pal.text }, GuiMsg.SetBool(BoolField.ShowFind, !s.show_find_bar))
+            icon_btn(mut v, "btn_logs", Icon.Logs, "Logs (F4)", if s.show_logs { active_st } else { btn_st }, if s.show_logs { pal.active_fg } else { pal.text }, GuiMsg.SetBool(BoolField.ShowLogs, !s.show_logs))
+            icon_btn(mut v, "btn_oauth", Icon.Key, "Drive Auth", btn_st, pal.text, GuiMsg.OpenModal(ModalKind.OAuth))
+            icon_btn(mut v, "btn_prefs", Icon.Settings, "Settings", btn_st, pal.text, GuiMsg.OpenModal(ModalKind.Preferences))
+            let (theme_icon, theme_lbl) = if s.settings.dark_mode { (Icon.Sun, "Light Mode") } else { (Icon.Moon, "Dark Mode") }
+            icon_btn(mut v, "btn_theme", theme_icon, theme_lbl, btn_st, pal.text, GuiMsg.ToggleTheme)
+            icon_btn(mut v, "btn_about", Icon.Info, "About", btn_st, pal.text, GuiMsg.OpenModal(ModalKind.About))
+        })
+
+        // Folder pairs
+        if s.show_folders_panel {
+            v.col("pairs_panel", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.row("pairs_hdr", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+                    icon_label(mut v, "pairs_t", Icon.FolderOpen, "Folder Pairs", pal.text)
+                    icon_btn(mut v, "add_pair", Icon.Plus, "Add Folder Pair", btn_st, pal.text, GuiMsg.AddPair)
+                })
+                v.scroll("pairs_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0 }, |mut v| {
+                    let idx = 0
+                    while idx < s.pairs.len() {
+                        render_pair(mut v, idx, s.pairs[idx].clone(), s.pairs.len(), txt, muted, card_st, btn_st, active_st, pal)
+                        idx += 1
+                    }
+                })
+            })
+        }
+
+        // Body: sidebar + main content
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+            if s.show_config_panel || s.show_overview_panel {
+                v.col("sidebar", ui.Box { style: panel_st, w: .Fixed { pt: 245.0 }, h: .Fill, gap: 4.0 }, |mut v| {
+                    if s.show_config_panel {
+                        icon_label(mut v, "cfg_hdr", Icon.Folder, "Configurations", pal.text)
+                        v.row("save_cfg", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+                            v.field("new_profile", "Job name", s.new_profile_name, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.NewProfileName, move value) })
+                            icon_only_btn(mut v, "save_profile", Icon.Save, btn_st, pal.text, GuiMsg.SaveProfile)
+                        })
+                        v.scroll("cfg_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 2.0 }, |mut v| {
+                            let i = 0
+                            while i < s.profiles.len() {
+                                let selected = s.selected_profile >= 0 && s.selected_profile.to_u64() == i
+                                v.row("prof_$i", ui.Box { gap: 2.0, align: .Center, w: .Fill }, |mut v| {
+                                    icon_btn(
+                                        mut v,
+                                        "prof_load_$i",
+                                        Icon.Folder,
+                                        s.profiles[i].name.clone(),
+                                        if selected { active_st } else { btn_st },
+                                        if selected { pal.active_fg } else { pal.text },
+                                        GuiMsg.SelectProfile(i),
+                                    )
+                                    icon_only_btn(mut v, "prof_del_$i", Icon.Close, btn_st, pal.delete, GuiMsg.DeleteProfile(i))
+                                })
+                                i += 1
+                            }
+                            if s.profiles.is_empty() {
+                                v.label_styled("No saved configurations.", muted)
+                            }
+                        })
+                    }
+                    if s.show_config_panel && s.show_overview_panel {
+                        ui.kit.divider_h(mut v, "side_div", tok)
+                    }
+                    if s.show_overview_panel {
+                        v.row("ov_header", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+                            icon_label(mut v, "ov_hdr", Icon.FolderOpen, "Overview", pal.text)
+                            if !s.selected_overview_prefix.is_empty() {
+                                icon_btn(mut v, "ov_all", Icon.Close, "Reset", chip_st, pal.text, GuiMsg.ClearOverview)
+                            }
+                        })
+                        v.scroll("ov_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                            let is_root = s.selected_overview_prefix.is_empty()
+                            icon_btn(
+                                mut v,
+                                "ov_root",
+                                Icon.FolderOpen,
+                                "All Folders (${s.display_ops.len()})",
+                                if is_root { active_st } else { btn_st },
+                                if is_root { pal.active_fg } else { pal.text },
+                                GuiMsg.ClearOverview,
+                            )
+                            for f in s.overview_folders {
+                                let active = s.selected_overview_prefix == f.path
+                                let label = "${f.path} (${f.items} · ${format_bytes(f.bytes)})"
+                                let okey = "ov_${f.path}"
+                                icon_btn(
+                                    mut v,
+                                    okey,
+                                    Icon.Folder,
+                                    label,
+                                    if active { active_st } else { btn_st },
+                                    if active { pal.active_fg } else { pal.text },
+                                    GuiMsg.SelectOverview(f.path.clone()),
+                                )
+                            }
+                        })
+                    }
+                })
+            }
+
+            v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                // Telemetry cards
+                v.row("telemetry", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    v.col("card_w", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        icon_label(mut v, "cw_ic", Icon.Workers, "Active Workers", pal.muted)
+                        v.label_styled("${snap.active_workers} / ${snap.target_workers} (max ${snap.max_workers})", txt)
+                    })
+                    v.col("card_tp", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        icon_label(mut v, "ctp_ic", Icon.Sync, "Throughput", pal.muted)
+                        v.label_styled("${format_bytes(snap.throughput_bps)}/s", txt)
+                    })
+                    v.col("card_tr", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        icon_label(mut v, "ctr_ic", Icon.Download, "Transferred", pal.muted)
+                        v.label_styled("${format_bytes(snap.bytes_transferred)} / ${format_bytes(snap.total_bytes_planned)}", txt)
+                    })
+                    v.col("card_cpu", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        icon_label(mut v, "ccpu_ic", Icon.Sliders, "CPU / Files", pal.muted)
+                        v.label_styled("${snap.cpu_usage_pct}% | ${snap.files_completed}/${snap.total_files_planned}", txt)
+                    })
+                })
+                let frac: f32 = if snap.total_bytes_planned > 0 {
+                    std.f32.clamp(snap.bytes_transferred.to_f32() / snap.total_bytes_planned.to_f32(), 0.0, 1.0)
+                } else if snap.total_files_planned > 0 {
+                    std.f32.clamp(snap.files_completed.to_f32() / snap.total_files_planned.to_f32(), 0.0, 1.0)
+                } else {
+                    0.0
+                }
+                ui.kit.progress_bar(mut v, "progress", frac, 420.0, tok)
+
+                if s.show_telemetry_plot && !s.throughput_history.is_empty() {
+                    let tp = s.throughput_history.clone()
+                    let wk = s.workers_history.clone()
+                    let tg = s.target_history.clone()
+                    let mut_max_t: f32 = 1.0
+                    if !tp.is_empty() {
+                        mut_max_t = tp[tp.len() - 1].t_sec
+                        if mut_max_t <= 0.0 { mut_max_t = 1.0 }
+                    }
+                    let mut_max_tp: f32 = 1.0
+                    for x in tp {
+                        if x.value > mut_max_tp { mut_max_tp = x.value }
+                    }
+                    let mut_max_wk: f32 = 1.0
+                    for x in wk {
+                        if x.value > mut_max_wk { mut_max_wk = x.value }
+                    }
+                    for x in tg {
+                        if x.value > mut_max_wk { mut_max_wk = x.value }
+                    }
+                    v.col("plot_box", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.row("plot_legend", ui.Box { gap: 12.0, align: .Center }, |mut v| {
+                            icon_label(mut v, "lg_tp", Icon.Sync, "Throughput", pal.plot_tp)
+                            icon_label(mut v, "lg_wk", Icon.Workers, "Workers", pal.plot_wk)
+                            icon_label(mut v, "lg_tg", Icon.Sliders, "Target", pal.plot_tg)
+                        })
+                        v.canvas_static("plot", ui.Size { w: 720.0, h: 110.0 }, |mut c| {
+                            let grid_st = ui.canvas.StrokeStyle { ink: pal.border, width: 1.0 }
+                            c.line(ui.canvas.Pt.new(4.0, 28.0), ui.canvas.Pt.new(716.0, 28.0), grid_st)
+                            c.line(ui.canvas.Pt.new(4.0, 56.0), ui.canvas.Pt.new(716.0, 56.0), grid_st)
+                            c.line(ui.canvas.Pt.new(4.0, 84.0), ui.canvas.Pt.new(716.0, 84.0), grid_st)
+                            paint_series(mut c, tp, mut_max_t, mut_max_tp, pal.plot_tp, 720.0, 110.0)
+                            paint_series(mut c, wk, mut_max_t, mut_max_wk, pal.plot_wk, 720.0, 110.0)
+                            paint_series(mut c, tg, mut_max_t, mut_max_wk, pal.plot_tg, 720.0, 110.0)
+                        })
+                    })
+                }
+
+                if s.show_view_filter_bar || s.show_find_bar {
+                    if s.show_view_filter_bar {
+                        v.row("filter_bar", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+                            let total = s.display_ops.len()
+                            let cr: u64 = 0
+                            let cl: u64 = 0
+                            let dl: u64 = 0
+                            let cf: u64 = 0
+                            let un: u64 = 0
+                            for p in s.pair_plans {
+                                cr += p.copy_to_right_count
+                                cl += p.copy_to_left_count
+                                dl += p.delete_right_count + p.delete_left_count
+                                cf += p.conflict_count
+                                un += p.unchanged_count
+                            }
+                            let pf = s.plan_filter
+                            icon_btn(mut v, "pf_all", Icon.Filter, "All ($total)", if pf == .All { active_st } else { chip_st }, if pf == .All { pal.active_fg } else { pal.text }, GuiMsg.SetPlanFilter(PlanFilter.All))
+                            icon_btn(mut v, "pf_cr", Icon.ArrowRight, "Copy L->R ($cr)", if pf == .CopyRight { active_st } else { chip_st }, if pf == .CopyRight { pal.active_fg } else { pal.copy_right }, GuiMsg.SetPlanFilter(PlanFilter.CopyRight))
+                            icon_btn(mut v, "pf_cl", Icon.ArrowLeft, "Copy R->L ($cl)", if pf == .CopyLeft { active_st } else { chip_st }, if pf == .CopyLeft { pal.active_fg } else { pal.copy_left }, GuiMsg.SetPlanFilter(PlanFilter.CopyLeft))
+                            icon_btn(mut v, "pf_del", Icon.Trash, "Delete ($dl)", if pf == .Deletes { active_st } else { chip_st }, if pf == .Deletes { pal.active_fg } else { pal.delete }, GuiMsg.SetPlanFilter(PlanFilter.Deletes))
+                            icon_btn(mut v, "pf_conf", Icon.Warning, "Conflict ($cf)", if pf == .Conflicts { active_st } else { chip_st }, if pf == .Conflicts { pal.active_fg } else { pal.conflict }, GuiMsg.SetPlanFilter(PlanFilter.Conflicts))
+                            icon_btn(mut v, "pf_eq", Icon.Equal, "Equal ($un)", if pf == .Unchanged { active_st } else { chip_st }, if pf == .Unchanged { pal.active_fg } else { pal.unchanged }, GuiMsg.SetPlanFilter(PlanFilter.Unchanged))
+                            if !s.display_ops.is_empty() {
+                                icon_btn(mut v, "sel_all", Icon.Check, "Check All", btn_st, pal.text, GuiMsg.SelectAll)
+                                icon_btn(mut v, "desel_all", Icon.Close, "Uncheck All", btn_st, pal.text, GuiMsg.DeselectAll)
+                            }
+                        })
+                    }
+                    if s.show_find_bar {
+                        v.row("find_bar", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+                            icon_label(mut v, "find_ic", Icon.Search, "Find:", pal.muted)
+                            v.field("find_field", "Search path", s.search_query, ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.Search, move value) })
+                            icon_btn(mut v, "export_csv", Icon.Download, "Export CSV", btn_st, pal.text, GuiMsg.ExportCsv)
+                            icon_btn(mut v, "export_json", Icon.Download, "Export JSON", btn_st, pal.text, GuiMsg.ExportJson)
+                        })
+                    }
+                }
+
+                // Comparison grid
+                if s.display_ops.is_empty() {
+                    v.col("empty", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
+                        v.canvas_static("empty_ic", ui.Size { w: 28.0, h: 28.0 }, |mut c| {
+                            paint_icon(mut c, Icon.Compare, pal.muted, 28.0)
+                        })
+                        v.label_styled("No comparison results yet.", txt)
+                        v.label_styled("Choose folders above and press Compare (F5).", muted)
+                    })
+                } else {
+                    let q = s.search_query.trim().lower()
+                    let pf = s.plan_filter
+                    let pref = s.selected_overview_prefix.clone()
+                    let visible: Vec<u64> = []
+                    let i = 0
+                    while i < s.display_ops.len() && visible.len() < 800 {
+                        let d = s.display_ops[i]
+                        let action_ok = match pf {
+                            PlanFilter.All => true,
+                            PlanFilter.CopyRight => d.op.action == .CopyToRight || d.op.action == .CreateDirRight,
+                            PlanFilter.CopyLeft => d.op.action == .CopyToLeft || d.op.action == .CreateDirLeft,
+                            PlanFilter.Deletes => d.op.action == .DeleteRight || d.op.action == .DeleteLeft,
+                            PlanFilter.Conflicts => d.op.action == .Conflict,
+                            PlanFilter.Unchanged => d.op.action == .Skip,
+                        }
+                        let pref_ok = pref.is_empty() || d.op.rel_path == pref || d.op.rel_path.starts_with("$pref/")
+                        let q_ok = q.is_empty() || d.op.rel_path.lower().contains(q.clone())
+                        if action_ok && pref_ok && q_ok {
+                            visible.push(i)
+                        }
+                        i += 1
+                    }
+                    let cols: [ui.GridTrack; 6] = [
+                        ui.GridTrack.fixed(30.0),
+                        ui.GridTrack.fr(1.0),
+                        ui.GridTrack.fixed(68.0),
+                        ui.GridTrack.fixed(112.0),
+                        ui.GridTrack.fr(1.0),
+                        ui.GridTrack.fixed(68.0),
+                    ]
+                    v.scroll("grid_scroll", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                        v.grid("grid", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, cols, |mut v| {
+                            v.label_styled("On", muted)
+                            v.label_styled("Left Item", muted)
+                            v.label_styled("Size", muted)
+                            v.label_styled("Action", muted)
+                            v.label_styled("Right Item", muted)
+                            v.label_styled("Size", muted)
+                            for vi in visible {
+                                let d = s.display_ops[vi]
+                                if d.op.action != .Skip {
+                                    let unchecked = is_unchecked_for_draw(s, d.pair_idx, d.op.rel_path)
+                                    icon_only_btn(
+                                        mut v,
+                                        "chk_$vi",
+                                        if unchecked { Icon.Equal } else { Icon.Check },
+                                        chip_st,
+                                        if unchecked { pal.muted } else { pal.status_ok },
+                                        GuiMsg.ToggleRow(d.pair_idx, d.op.rel_path.clone()),
+                                    )
+                                } else {
+                                    v.label_styled("", muted)
+                                }
+                                if d.op.left is .Some(_) {
+                                    v.label_styled(d.op.rel_path, txt)
+                                } else {
+                                    v.label_styled("--", muted)
+                                }
+                                if d.op.left is .Some(l) {
+                                    v.label_styled(format_bytes(l.size), txt)
+                                } else {
+                                    v.label_styled("", muted)
+                                }
+                                let (a_icon, a_label, a_color) = action_meta(d.op.action, pal)
+                                let has_l = d.op.left is .Some(_)
+                                let has_r = d.op.right is .Some(_)
+                                let nxt = next_override(d.op.action, has_l, has_r)
+                                icon_btn(
+                                    mut v,
+                                    "act_$vi",
+                                    a_icon,
+                                    a_label,
+                                    chip_st,
+                                    a_color,
+                                    GuiMsg.OverrideAction(d.pair_idx, d.op.rel_path.clone(), nxt),
+                                )
+                                if d.op.right is .Some(_) {
+                                    v.label_styled(d.op.rel_path, txt)
+                                } else {
+                                    v.label_styled("--", muted)
+                                }
+                                if d.op.right is .Some(r) {
+                                    v.label_styled(format_bytes(r.size), txt)
+                                } else {
+                                    v.label_styled("", muted)
+                                }
+                            }
+                        })
+                    })
+                }
+            })
+        })
+
+        if s.show_logs {
+            v.col("logs_panel", ui.Box { style: panel_st, w: .Fill, h: .Fixed { pt: 120.0 }, gap: 2.0 }, |mut v| {
+                v.row("logs_hdr", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+                    icon_label(mut v, "logs_ic", Icon.Logs, "Activity Log (F4)", pal.text)
+                    icon_btn(mut v, "clear_logs", Icon.Trash, "Clear", chip_st, pal.text, GuiMsg.ClearLogs)
+                })
+                v.scroll("logs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }, |mut v| {
+                    for line in s.logs {
+                        v.label_styled(line, muted)
+                    }
+                })
+            })
+        }
+
+        // Status bar with semantic Light/Dark state color
+        v.row("status", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let st_color = match s.run_state {
+                RunState.Idle => pal.status_idle,
+                RunState.Scanning | RunState.Syncing => pal.status_active,
+                RunState.PlanReady | RunState.Finished => pal.status_ok,
+                RunState.Cancelled => pal.status_warn,
+                RunState.Error => pal.status_error,
+            }
+            let st_icon = match s.run_state {
+                RunState.Idle => Icon.Equal,
+                RunState.Scanning => Icon.Compare,
+                RunState.Syncing => Icon.Sync,
+                RunState.PlanReady | RunState.Finished => Icon.Check,
+                RunState.Cancelled => Icon.Warning,
+                RunState.Error => Icon.Close,
+            }
+            icon_label(mut v, "st_badge", st_icon, "[${s.run_state}]", st_color)
+            v.label_styled(s.status_message, muted)
+            if s.oauth_busy {
+                icon_label(mut v, "st_oa", Icon.Key, "OAuth: waiting...", pal.status_active)
+            }
+        })
+    })
+
+    render_modals(mut v, s, txt, muted, btn_st, active_st, primary_st, tok, pal)
+}
+
+priv fn is_unchecked_for_draw(s: GuiState, pair_idx: u64, rel_path: str) -> bool {
+    for u in s.unchecked_ops {
+        if u.pair_idx == pair_idx && u.rel_path == rel_path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn render_modals(
+    mut v: ui.View<GuiMsg>,
+    s: GuiState,
+    txt: ui.StyleId,
+    muted: ui.StyleId,
+    btn_st: ui.StyleId,
+    active_st: ui.StyleId,
+    primary_st: ui.StyleId,
+    tok: ui.tokens.Theme,
+    pal: Palette,
+) {
+    ui.kit.dialog(mut v, "m_cmp", s.modals.show_cmp_settings, "Comparison Settings (F6)", tok, GuiMsg.CloseModal(ModalKind.CompareSettings), |mut v| {
+        v.label_styled("Comparison variant:", txt)
+        ui.kit.radio_row(mut v, "cmp_t", "File time and size (Fastest)", s.compare_mode == .TimeAndSize, GuiMsg.SetCompareMode(.TimeAndSize), tok)
+        ui.kit.radio_row(mut v, "cmp_s", "File size only", s.compare_mode == .SizeOnly, GuiMsg.SetCompareMode(.SizeOnly), tok)
+        ui.kit.radio_row(mut v, "cmp_c", "File content (SHA-256)", s.compare_mode == .ContentHash, GuiMsg.SetCompareMode(.ContentHash), tok)
+        v.row("mtime_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Modification time tolerance (sec):", txt)
+            let vstr = std.text.show(s.settings.mtime_tolerance_secs)
+            v.field("mtime_f", "Seconds", vstr, ui.FieldSpec { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetText(TextFieldId.MtimeTolerance, move value) })
+        })
+    })
+
+    ui.kit.dialog(mut v, "m_filter", s.modals.show_filter_settings, "Filter Settings (F7)", tok, GuiMsg.CloseModal(ModalKind.FilterSettings), |mut v| {
+        v.label_styled("Include glob patterns (comma-separated, empty = all):", txt)
+        v.field("inc_f", "Include globs", s.include_globs, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetText(TextFieldId.Include, move value) })
+        v.label_styled("Exclude glob patterns (comma-separated):", txt)
+        v.field("exc_f", "Exclude globs", s.exclude_globs, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, { move value => GuiMsg.SetText(TextFieldId.Exclude, move value) })
+        v.toggle_on("f_ignore_hidden", "Ignore hidden files and folders", s.ignore_hidden, { b => GuiMsg.SetBool(BoolField.IgnoreHidden, b) })
+    })
+
+    ui.kit.dialog(mut v, "m_sync", s.modals.show_sync_settings, "Synchronization Settings (F8)", tok, GuiMsg.CloseModal(ModalKind.SyncSettings), |mut v| {
+        v.label_styled("Synchronization variant:", txt)
+        ui.kit.radio_row(mut v, "sm_two", "Two-Way (SQLite DB)", s.sync_mode == .TwoWay, GuiMsg.SetSyncMode(.TwoWay), tok)
+        ui.kit.radio_row(mut v, "sm_mir", "Mirror (overwrite & delete)", s.sync_mode == .Mirror, GuiMsg.SetSyncMode(.Mirror), tok)
+        ui.kit.radio_row(mut v, "sm_upd", "Update (newer only, no deletes)", s.sync_mode == .Update, GuiMsg.SetSyncMode(.Update), tok)
+        ui.kit.radio_row(mut v, "sm_cpy", "Copy (no deletes)", s.sync_mode == .Copy, GuiMsg.SetSyncMode(.Copy), tok)
+        ui.kit.divider_h(mut v, "sm_div1", tok)
+        v.label_styled("Adaptive worker policy:", txt)
+        v.row("pol_btns", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+            let is_a = s.policy_kind == PolicyKind.AutoMax
+            let is_b = s.policy_kind == PolicyKind.Balanced
+            let is_f = s.policy_kind == PolicyKind.Fixed
+            icon_btn(mut v, "p_auto", Icon.Workers, "Auto (Max)", if is_a { active_st } else { btn_st }, if is_a { pal.active_fg } else { pal.text }, GuiMsg.SetPolicy(PolicyKind.AutoMax))
+            icon_btn(mut v, "p_bal", Icon.Scale, "Balanced", if is_b { active_st } else { btn_st }, if is_b { pal.active_fg } else { pal.text }, GuiMsg.SetPolicy(PolicyKind.Balanced))
+            icon_btn(mut v, "p_fix", Icon.Sliders, "Fixed", if is_f { active_st } else { btn_st }, if is_f { pal.active_fg } else { pal.text }, GuiMsg.SetPolicy(PolicyKind.Fixed))
+        })
+        v.row("pol_vals", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Balanced CPU %:", muted)
+            let bp = std.text.show(s.balanced_cpu_pct)
+            v.field("bp_f", "CPU percent", bp, ui.FieldSpec { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.BalancedPct, move value) })
+            v.label_styled("Fixed workers:", muted)
+            let fw = std.text.show(s.fixed_workers)
+            v.field("fw_f", "Workers", fw, ui.FieldSpec { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.FixedWorkers, move value) })
+        })
+        ui.kit.divider_h(mut v, "sm_div2", tok)
+        v.label_styled("Delete / overwrite files:", txt)
+        ui.kit.radio_row(mut v, "dp_perm", "Permanent", s.deletion_policy == .Permanent, GuiMsg.SetDeletion(.Permanent), tok)
+        ui.kit.radio_row(mut v, "dp_ver", "Versioning", s.deletion_policy == .Versioning, GuiMsg.SetDeletion(.Versioning), tok)
+        v.row("ver_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Versioning folder:", muted)
+            v.field("ver_f", "Versioning folder", s.versioning_folder, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.VersionFolder, move value) })
+            icon_btn(mut v, "ver_pick", Icon.FolderOpen, "Browse...", btn_st, pal.text, GuiMsg.PickVersionFolder)
+        })
+        v.row("ver_style_row", ui.Box { gap: 4.0, align: .Center }, |mut v| {
+            let v1 = s.versioning_style == .TimestampFolder
+            let v2 = s.versioning_style == .TimestampFile
+            let v3 = s.versioning_style == .Replace
+            icon_btn(mut v, "vs_tf", Icon.Folder, "Timestamp Folder", if v1 { active_st } else { btn_st }, if v1 { pal.active_fg } else { pal.text }, GuiMsg.SetVersionStyle(.TimestampFolder))
+            icon_btn(mut v, "vs_tfi", Icon.Save, "Timestamp File", if v2 { active_st } else { btn_st }, if v2 { pal.active_fg } else { pal.text }, GuiMsg.SetVersionStyle(.TimestampFile))
+            icon_btn(mut v, "vs_rep", Icon.Sync, "Replace", if v3 { active_st } else { btn_st }, if v3 { pal.active_fg } else { pal.text }, GuiMsg.SetVersionStyle(.Replace))
+        })
+        v.row("pid_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Pair ID:", muted)
+            v.field("pid_f", "Pair ID", s.custom_pair_id, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.PairId, move value) })
+        })
+        v.toggle_on("cln_temp", "Clean up leftover staging files", s.settings.cleanup_temp_files, { b => GuiMsg.SetBool(BoolField.CleanupTemp, b) })
+    })
+
+    ui.kit.dialog(mut v, "m_prefs", s.modals.show_preferences, "Preferences", tok, GuiMsg.CloseModal(ModalKind.Preferences), |mut v| {
+        v.label_styled("Saved in ~/.config/fairsync/settings.json", muted)
+        v.toggle_on("pref_dark", "Dark mode", s.settings.dark_mode, { b => GuiMsg.SetBool(BoolField.DarkMode, b) })
+        v.row("pref_small", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Small-file threshold (KiB):", txt)
+            let sv = std.text.show(s.settings.small_file_threshold_kib)
+            v.field("small_f", "KiB", sv, ui.FieldSpec { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.SmallThreshold, move value) })
+        })
+        v.row("pref_large", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Max large-file workers:", txt)
+            let lv = std.text.show(s.settings.max_large_file_workers)
+            v.field("large_f", "Workers", lv, ui.FieldSpec { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.MaxLargeWorkers, move value) })
+        })
+        v.row("pref_db", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("SQLite State DB path:", txt)
+            v.field("db_f", "DB path", s.settings.custom_db_path, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.DbPath, move value) })
+        })
+        v.label_styled("Empty uses ${default_db_path_label()}", muted)
+        v.toggle_on("pref_ws", "Ignore native Google Docs/Sheets/Slides", s.settings.ignore_google_workspace_docs, { b => GuiMsg.SetBool(BoolField.IgnoreWorkspace, b) })
+    })
+
+    ui.kit.dialog(mut v, "m_oauth", s.modals.show_oauth, "Google Drive OAuth 2.0 Authorization", tok, GuiMsg.CloseModal(ModalKind.OAuth), |mut v| {
+        v.label_styled("Credentials are saved in ~/.config/fairsync/fairsync.env (0600).", muted)
+        v.row("oa_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Account:", txt)
+            v.field("oa_acct", "Account", s.oauth_account, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.OAuthAccount, move value) })
+        })
+        v.row("ocid_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Client ID:", txt)
+            v.field("ocid", "Client ID", s.oauth_client_id, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.OAuthClientId, move value) })
+        })
+        v.row("ocsec_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Client Secret:", txt)
+            v.field("ocsec", "Client Secret", s.oauth_client_secret, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.OAuthClientSecret, move value) })
+        })
+        if s.oauth_busy {
+            icon_label(mut v, "oa_wait", Icon.Key, "Waiting for browser authorization...", pal.status_active)
+        } else {
+            icon_btn(mut v, "oauth_start", Icon.Key, "Start Authorization", primary_st, pal.primary_fg, GuiMsg.StartOAuth)
+        }
+        if !s.oauth_url.is_empty() {
+            v.label_styled("Open this URL in your browser:", muted)
+            v.label_styled(s.oauth_url, txt)
+        }
+        if !s.oauth_status.is_empty() {
+            v.label_styled(s.oauth_status, txt)
+        }
+    })
+
+    ui.kit.dialog(mut v, "m_ls", s.modals.show_ls, "Target Browser (ls)", tok, GuiMsg.CloseModal(ModalKind.Ls), |mut v| {
+        v.row("ls_row", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label_styled("Target:", txt)
+            v.field("ls_target", "Path or gdrive:<folder>", s.ls_target, ui.FieldSpec { h: .Fixed { pt: 26.0 } }, { move value => GuiMsg.SetText(TextFieldId.LsTarget, move value) })
+            icon_btn(mut v, "ls_pick", Icon.FolderOpen, "Browse...", btn_st, pal.text, GuiMsg.PickLsFolder)
+            icon_btn(mut v, "ls_scan", Icon.Compare, "Scan", primary_st, pal.primary_fg, GuiMsg.StartLs)
+            icon_btn(mut v, "ls_export", Icon.Download, "Export JSON", btn_st, pal.text, GuiMsg.ExportLsJson)
+        })
+        if !s.ls_status.is_empty() {
+            v.label_styled(s.ls_status, muted)
+        }
+        v.scroll("ls_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 1.0 }, |mut v| {
+            let shown: u64 = 0
+            for e in s.ls_entries {
+                if shown >= 200 { break }
+                let e_icon = if e.kind == fairsync.core.EntryKind.Directory { Icon.Folder } else { Icon.Equal }
+                icon_label(mut v, "ls_e_$shown", e_icon, "${format_bytes(e.size)}  ${e.rel_path}", pal.text)
+                shown += 1
+            }
+        })
+    })
+
+    ui.kit.dialog(mut v, "m_about", s.modals.show_about, "About FairSync", tok, GuiMsg.CloseModal(ModalKind.About), |mut v| {
+        icon_label(mut v, "ab_t", Icon.Sync, "FairSync 0.1.0 — Multi-threaded sync & backup in Blood", pal.text)
+        v.label_styled("Adaptive worker scaling · Local + Google Drive · SQLite state", muted)
+        v.label_styled("Keyboard: F4 Logs, F5 Compare, F6 Comparison, F7 Filter, F8 Sync settings, F9 Synchronize", muted)
+    })
+}
+
+priv fn default_db_path_label() -> str {
+    "~/.local/share/fairsync/state.db"
+}
+
+test "gui renders plans, plot, logs and modals" {
+    provide { ui.WindowHost } {
+        let op = fairsync.core.PlannedOp {
+            rel_path: "a.txt",
+            action: .CopyToRight,
+            left: .Some(fairsync.core.FileEntry {
+                rel_path: "a.txt", kind: .File, size: 12, mtime_ns: 100, hash: .None, remote_id: .None,
+            }),
+            right: .None,
+            bytes_to_transfer: 12,
+        }
+        let plan = fairsync.core.SyncPlan {
+            ops: [op.clone()],
+            copy_to_right_count: 1,
+            copy_to_left_count: 0,
+            delete_right_count: 0,
+            delete_left_count: 0,
+            dir_create_count: 0,
+            conflict_count: 0,
+            unchanged_count: 0,
+            total_bytes_to_transfer: 12,
+        }
+        let state = GuiState.new(AppSettings.default(), [])
+        state.pair_plans = [plan]
+        state.display_ops = [DisplayOp { pair_idx: 0, op }]
+        state.overview_folders = [OverviewFolder { path: "root".clone(), items: 1, bytes: 12 }]
+        state.snapshot = fairsync.core.TelemetrySnapshot { files_completed: 1, total_files_planned: 2, bytes_transferred: 12, total_bytes_planned: 24 }
+        state.throughput_history = [PlotSample { t_sec: 0.0, value: 1.0 }, PlotSample { t_sec: 1.0, value: 2.0 }]
+        state.workers_history = [PlotSample { t_sec: 0.0, value: 1.0 }, PlotSample { t_sec: 1.0, value: 2.0 }]
+        state.target_history = [PlotSample { t_sec: 0.0, value: 2.0 }, PlotSample { t_sec: 1.0, value: 2.0 }]
+        state.logs = ["line one".clone(), "line two".clone()]
+        state.show_logs = true
+        state.ls_entries = [fairsync.core.FileEntry {
+            rel_path: "a.txt", kind: .File, size: 12, mtime_ns: 100, hash: .None, remote_id: .None,
+        }]
+        state.modals = ModalState {
+            show_cmp_settings: true,
+            show_filter_settings: true,
+            show_sync_settings: true,
+            show_preferences: true,
+            show_oauth: true,
+            show_ls: true,
+            show_about: true,
+        }
+        let live = Shared.new_mutex<fairsync.core.TelemetrySnapshot>(state.snapshot.clone())
+        defer Shared.release_mutex(move live)
+        let w = ui.Scene.open<GuiMsg>(64, 1360.0, 880.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, { s, mut v => draw_app(s, mut v, live) })
+        assert state.display_ops.len() == 1
+    }
+}
+
+test "gui renders light mode without error" {
+    provide { ui.WindowHost } {
+        let settings = AppSettings.default()
+        settings.dark_mode = false
+        let state = GuiState.new(settings, [])
+        let op = fairsync.core.PlannedOp {
+            rel_path: "light.txt",
+            action: .Conflict,
+            left: .Some(fairsync.core.FileEntry {
+                rel_path: "light.txt", kind: .File, size: 10, mtime_ns: 100, hash: .None, remote_id: .None,
+            }),
+            right: .Some(fairsync.core.FileEntry {
+                rel_path: "light.txt", kind: .File, size: 20, mtime_ns: 200, hash: .None, remote_id: .None,
+            }),
+            bytes_to_transfer: 0,
+        }
+        state.display_ops = [DisplayOp { pair_idx: 0, op }]
+        let live = Shared.new_mutex<fairsync.core.TelemetrySnapshot>(state.snapshot.clone())
+        defer Shared.release_mutex(move live)
+        let w = ui.Scene.open<GuiMsg>(64, 1360.0, 880.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, { s, mut v => draw_app(s, mut v, live) })
+        assert !state.settings.dark_mode
+    }
+}

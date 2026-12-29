@@ -1,0 +1,439 @@
+namespace fairsync.gui
+
+/// Bound the worker->UI queue so a long/stalled sync cannot grow memory without bound.
+const MAX_PENDING_UPDATES: u64 = 1024
+
+priv fn push_update(updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>, move u: GuiUpdate) {
+    Shared.with_mutex(updates, { q =>
+        if q.len() >= MAX_PENDING_UPDATES {
+            let _ = q.pop_front()
+        }
+        q.push_back(move u)
+    })
+}
+
+priv fn push_log(updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>, move line: str) {
+    push_update(updates, GuiUpdate.Log { line })
+}
+
+pub fn worker_main(
+    commands: Shared<Mutex<std.VecDeque<GuiCommand>>>,
+    updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>,
+    live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>,
+    cancel: Shared<Mutex<bool>>,
+    stop: Shared<Mutex<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.os.Libc, std.tasks.Tasks, http.Client, fairsync.core.CopyRangeSys } {
+    loop {
+        let stopping = Shared.with_mutex(stop, { x => x })
+        if stopping {
+            break
+        }
+        let cmd_opt = Shared.with_mutex(commands, { q => q.pop_front() })
+        let cmd = match cmd_opt {
+            .Some(c) => c,
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        match move cmd {
+            .Shutdown => break,
+            .Compare(req) => {
+                let res: Result<Vec<fairsync.core.SyncPlan>, fairsync.core.FairSyncError> = try { .Ok(do_compare(req)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(plans) => push_update(updates, GuiUpdate.Plans { plans }),
+                    .Err(e) => push_update(updates, GuiUpdate.CompareFailed { message: std.text.show(e) }),
+                }
+            }
+            .Sync(req) => {
+                Shared.with_mutex(cancel, { x => x = false })
+                let res: Result<fairsync.core.TelemetrySnapshot, fairsync.core.FairSyncError> = try { .Ok(do_sync(req, live, updates, cancel)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(snapshot) => push_update(updates, GuiUpdate.SyncFinished { snapshot }),
+                    .Err(e) => {
+                        if e is .Cancelled {
+                            push_update(updates, GuiUpdate.SyncCancelled)
+                        } else {
+                            push_update(updates, GuiUpdate.SyncFailed { message: std.text.show(e) })
+                        }
+                    }
+                }
+            }
+            .Auth(req) => {
+                let res: Result<(), fairsync.core.FairSyncError> = try { .Ok(do_auth(req, updates)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(()) => push_update(updates, GuiUpdate.AuthDone { ok: true, message: "Authorized successfully." }),
+                    .Err(e) => push_update(updates, GuiUpdate.AuthDone { ok: false, message: std.text.show(e) }),
+                }
+            }
+            .Ls(req) => {
+                let res: Result<Vec<fairsync.core.FileEntry>, fairsync.core.FairSyncError> = try { .Ok(do_ls(req)?) } catch { e => .Err(e) }
+                match res {
+                    .Ok(entries) => push_update(updates, GuiUpdate.LsDone { ok: true, entries, message: "" }),
+                    .Err(e) => push_update(updates, GuiUpdate.LsDone { ok: false, entries: [], message: std.text.show(e) }),
+                }
+            }
+        }
+    }
+}
+
+priv fn split_globs(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in csv.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn build_filter(exclude_csv: str, include_csv: str, ignore_hidden: bool) -> fairsync.core.FilterRules fails { fairsync.core.FairSyncError } {
+    let ex: Vec<str> = ["*.fairsync_tmp", "*.ffs_tmp"]
+    for p in split_globs(exclude_csv) {
+        ex.push(p.clone())
+    }
+    let inc = split_globs(include_csv)
+    fairsync.core.FilterRules.new(ex, inc, ignore_hidden)?
+}
+
+priv fn find_token(tokens: [(str, str)], account: str) -> Option<str> {
+    for t in tokens {
+        if t.0 == account {
+            return .Some(t.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_endpoint(ep: EndpointConfig, job: GuiJobConfig, db: fairsync.core.StateDb) -> fairsync.core.Backend needs { std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    if ep.kind == EndpointKind.Local {
+        let p = ep.local_path.trim().clone()
+        return .Local(fairsync.core.LocalBackend.new(p, .Some(db.share())))
+    }
+    let account = ep.gdrive_account.trim().clone()
+    let acct = if account.is_empty() { "default".clone() } else { account }
+    let folder0 = ep.gdrive_folder_id.trim().clone()
+    let folder = if folder0.is_empty() { "root".clone() } else { folder0 }
+    let token_opt = find_token(job.gdrive_tokens, acct.clone())
+    let token = match token_opt {
+        .Some(t) => t,
+        .None => fail fairsync.core.FairSyncError.Auth { message: "No Google Drive token for account '$acct'. Use Drive Auth." }
+    }
+    .GDrive(fairsync.core.GoogleDriveBackend.new(fairsync.core.GoogleDriveConfig {
+        account_id: acct,
+        root_folder_id: folder,
+        access_token: token,
+        ignore_google_workspace_docs: job.ignore_google_workspace_docs,
+    }, .Some(db.share())))
+}
+
+priv fn pair_id_for(job: GuiJobConfig, idx: u64, left: fairsync.core.Backend, right: fairsync.core.Backend) -> str {
+    let custom = job.custom_pair_id.trim()
+    if !custom.is_empty() {
+        if job.pairs.len() == 1 {
+            return custom.clone()
+        }
+        let id = "$custom:$idx"
+        return id
+    }
+    let id = "gui:$idx:"
+    id.push(fairsync.core.backend_name(left))
+    id.push("<->")
+    id.push(fairsync.core.backend_name(right))
+    id
+}
+
+priv fn scheduler_for(job: GuiJobConfig) -> fairsync.core.SchedulerConfig {
+    let policy = match job.policy_kind {
+        PolicyKind.AutoMax => fairsync.core.ResourcePolicy.AutoMax,
+        PolicyKind.Balanced => fairsync.core.ResourcePolicy.Balanced { max_cpu_pct: job.balanced_cpu_pct },
+        PolicyKind.Fixed => fairsync.core.ResourcePolicy.Fixed { workers: job.fixed_workers },
+    }
+    let large = if job.max_large_file_workers < 1 { 1 } else { job.max_large_file_workers }
+    let thresh = job.small_file_threshold_kib.saturating_mul(1024)
+    fairsync.core.SchedulerConfig {
+        policy,
+        min_workers: 1,
+        max_workers: 64,
+        initial_workers: 4,
+        tick_interval_ns: 300_000_000,
+        small_file_threshold_bytes: thresh,
+        max_large_file_workers: large,
+    }
+}
+
+priv fn sync_config_for(job: GuiJobConfig, pair_id: str) -> fairsync.core.SyncConfig {
+    let vf: Option<str> = if job.versioning_folder.trim().is_empty() { .None } else { .Some(job.versioning_folder.trim().clone()) }
+    fairsync.core.SyncConfig {
+        pair_id: pair_id.clone(),
+        mode: job.sync_mode,
+        compare: job.compare_mode,
+        mtime_tolerance_secs: job.mtime_tolerance_secs,
+        dry_run: job.dry_run,
+        cleanup_temp_files: job.cleanup_temp_files,
+        deletion_policy: job.deletion_policy,
+        versioning_style: job.versioning_style,
+        versioning_folder: vf,
+        max_delete: .None,
+        fsync_on_write: false,
+        skip_symlinks: true,
+        verify_checksum: false,
+        use_trash: false,
+        conflict_resolve: .None,
+        hash_algo: .Sha256,
+        bwlimit_bps: .None,
+        preserve_perms: false,
+        track_renames: false,
+        delta_transfer: false,
+    }
+}
+
+priv fn do_compare(req: GuiCompareRequest) -> Vec<fairsync.core.SyncPlan> needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { fairsync.core.FairSyncError } {
+    let db = fairsync.core.StateDb.open(req.job.db_path)?
+    defer fairsync.core.StateDb.close(move db)
+    let plans: Vec<fairsync.core.SyncPlan> = []
+    let idx: u64 = 0
+    while idx < req.job.pairs.len() {
+        let pair = req.job.pairs[idx].clone()
+        let left = resolve_endpoint(pair.left, req.job, db)?
+        defer fairsync.core.backend_release(move left)
+        let right = resolve_endpoint(pair.right, req.job, db)?
+        defer fairsync.core.backend_release(move right)
+        let filter = build_filter(req.job.exclude_globs, req.job.include_globs, req.job.ignore_hidden)?
+        let pid = pair_id_for(req.job, idx, left, right)
+        let engine = fairsync.core.SyncEngine.new(sync_config_for(req.job, pid), scheduler_for(req.job), filter, .Some(db.share()))
+        defer fairsync.core.SyncEngine.release(move engine)
+        let events = fairsync.core.EventBus.new()
+        defer fairsync.core.EventBus.release(move events)
+        let cancel = fairsync.core.CancelFlag.new()
+        defer fairsync.core.CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(left, right, events, cancel)?
+        plans.push(move plan)
+        idx += 1
+    }
+    plans
+}
+
+priv fn format_event(move ev: fairsync.core.SyncEvent) -> Option<str> {
+    match move ev {
+        .ScanFinished { side, total_items } => {
+            let s = "Scanned $side: $total_items items"
+            .Some(s)
+        }
+        .WorkerPoolAdjusted { previous, new_target, reason } => {
+            let s = "Workers adjusted: $previous -> $new_target ($reason)"
+            .Some(s)
+        }
+        .ItemError { rel_path, error } => {
+            let s = "[ITEM ERROR] $rel_path: $error"
+            .Some(s)
+        }
+        _ => .None,
+    }
+}
+
+priv fn drain_event_logs(events: fairsync.core.EventBus, updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>) {
+    let evs = events.drain(0)
+    for ev in move evs {
+        if format_event(move ev) is .Some(line) {
+            push_log(updates, line)
+        }
+    }
+}
+
+priv fn sampler_loop(
+    metrics: fairsync.core.SyncMetrics,
+    events: fairsync.core.EventBus,
+    live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>,
+    done: Shared<Mutex<bool>>,
+    updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>,
+) needs { std.sys.Clock } {
+    while !Shared.with_mutex(done, { x => x }) {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let snap = metrics.snapshot()
+        Shared.with_mutex(live, { cur => cur = snap.clone() })
+        drain_event_logs(events, updates)
+    }
+}
+
+priv fn do_sync(
+    req: GuiSyncRequest,
+    live: Shared<Mutex<fairsync.core.TelemetrySnapshot>>,
+    updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>,
+    cancel_shared: Shared<Mutex<bool>>,
+) -> fairsync.core.TelemetrySnapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks, http.Client, fairsync.core.CopyRangeSys } fails { fairsync.core.FairSyncError } {
+    let db = fairsync.core.StateDb.open(req.job.db_path)?
+    defer fairsync.core.StateDb.close(move db)
+    let metrics = fairsync.core.SyncMetrics.new()
+    defer fairsync.core.SyncMetrics.release(move metrics)
+    let last_snap = fairsync.core.TelemetrySnapshot {}
+    let idx: u64 = 0
+    while idx < req.job.pairs.len() {
+        let pair = req.job.pairs[idx].clone()
+        let plan = req.plans[idx].clone()
+        let left = resolve_endpoint(pair.left, req.job, db)?
+        defer fairsync.core.backend_release(move left)
+        let right = resolve_endpoint(pair.right, req.job, db)?
+        defer fairsync.core.backend_release(move right)
+        let filter = build_filter(req.job.exclude_globs, req.job.include_globs, req.job.ignore_hidden)?
+        let pid = pair_id_for(req.job, idx, left, right)
+        let engine = fairsync.core.SyncEngine.new(sync_config_for(req.job, pid), scheduler_for(req.job), filter, .Some(db.share()))
+        defer fairsync.core.SyncEngine.release(move engine)
+        let events = fairsync.core.EventBus.new()
+        defer fairsync.core.EventBus.release(move events)
+        let cf = fairsync.core.CancelFlag.from_shared(cancel_shared.share())
+        defer fairsync.core.CancelFlag.release(move cf)
+        let done = Shared.new_mutex<bool>(false)
+        let res = scope {
+            let st = fork {
+                let m = metrics.share()
+                defer fairsync.core.SyncMetrics.release(move m)
+                let e = events.share()
+                defer fairsync.core.EventBus.release(move e)
+                let l = live.share()
+                defer Shared.release_mutex(move l)
+                let d = done.share()
+                defer Shared.release_mutex(move d)
+                let u = updates.share()
+                defer Shared.release_mutex(move u)
+                sampler_loop(m, e, l, d, u)
+            }
+            let r: Result<fairsync.core.TelemetrySnapshot, fairsync.core.FairSyncError> = try {
+                .Ok(engine.execute_in_dir(left, right, plan, "/tmp", metrics, events, cf)?)
+            } catch {
+                e => .Err(e)
+            }
+            Shared.with_mutex(done, { x => x = true })
+            std.tasks.Task.join_ok(move st)
+            drain_event_logs(events, updates)
+            r
+        }
+        Shared.release_mutex(move done)
+        let snap = res?
+        last_snap = snap
+        Shared.with_mutex(live, { cur => cur = last_snap.clone() })
+        idx += 1
+    }
+    last_snap
+}
+
+priv fn do_auth(req: GuiAuthRequest, updates: Shared<Mutex<std.VecDeque<GuiUpdate>>>) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, http.Client } fails { fairsync.core.FairSyncError } {
+    let creds = fairsync.core.OAuthAppCredentials { client_id: req.client_id.clone(), client_secret: req.client_secret.clone() }
+    let cb_updates = updates
+    let token = fairsync.core.authorize_google_drive_flow(creds, { url =>
+        push_update(cb_updates, GuiUpdate.AuthUrl { url: url.clone() })
+    })?
+    fairsync.core.token_store_save_at(req.token_path, token)?
+    ()
+}
+
+priv fn parse_gdrive_target(rest: str) -> (str, str) {
+    let pair = try { std.text.split_once(rest, "@")? } catch {
+        std.NotFound { .. } => {
+            return ("default", if rest.is_empty() { "root" } else { rest.clone() })
+        }
+    }
+    (pair.before.clone(), pair.after.clone())
+}
+
+priv fn do_ls(req: GuiLsRequest) -> Vec<fairsync.core.FileEntry> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { fairsync.core.FairSyncError } {
+    let filter = build_filter(req.exclude_globs, req.include_globs, req.ignore_hidden)?
+    let cancel = fairsync.core.CancelFlag.new()
+    defer fairsync.core.CancelFlag.release(move cancel)
+    let backend: fairsync.core.Backend = if req.target.starts_with("gdrive:") {
+        let rest = req.target[7..].clone()
+        let (account0, folder0) = parse_gdrive_target(rest)
+        let account = if account0.is_empty() { "default".clone() } else { account0 }
+        let folder = if folder0.is_empty() { "root".clone() } else { folder0 }
+        if req.gdrive_token.is_empty() {
+            fail fairsync.core.FairSyncError.Auth { message: "No Google Drive token for account '$account'." }
+        }
+        .GDrive(fairsync.core.GoogleDriveBackend.new(fairsync.core.GoogleDriveConfig {
+            account_id: account,
+            root_folder_id: folder,
+            access_token: req.gdrive_token.clone(),
+            ignore_google_workspace_docs: req.ignore_google_workspace_docs,
+        }, .None))
+    } else {
+        .Local(fairsync.core.LocalBackend.new(req.target.clone(), .None))
+    }
+    defer fairsync.core.backend_release(move backend)
+    fairsync.core.backend_scan(backend, filter, cancel)?
+}
+
+test "split globs trims empties" {
+    let g = split_globs(" *.tmp , , target/** ")
+    assert g.len() == 2 && g[0] == "*.tmp" && g[1] == "target/**"
+}
+
+test "parse gdrive target" {
+    let (a, f) = parse_gdrive_target("default@root")
+    assert a == "default" && f == "root"
+    let (a2, f2) = parse_gdrive_target("folder123")
+    assert a2 == "default" && f2 == "folder123"
+    let (a3, f3) = parse_gdrive_target("")
+    assert a3 == "default" && f3 == "root"
+}
+
+test "gui worker compare and sync local pair" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), fairsync.core.CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.write("/left/a.txt", std.bytes.of_str("hi"))?
+        std.sys.Fs.write("/right/old.txt", std.bytes.of_str("remove"))?
+        let pair = FolderPairConfig {
+            left: EndpointConfig.local("/left"),
+            right: EndpointConfig.local("/right"),
+        }
+        let job = GuiJobConfig {
+            pairs: [pair],
+            sync_mode: .Mirror,
+            compare_mode: .TimeAndSize,
+            dry_run: false,
+            policy_kind: .AutoMax,
+            balanced_cpu_pct: 75.0,
+            fixed_workers: 4,
+            exclude_globs: "",
+            include_globs: "",
+            ignore_hidden: false,
+            custom_pair_id: "",
+            mtime_tolerance_secs: 2,
+            ignore_google_workspace_docs: true,
+            db_path: "/state.db",
+            gdrive_tokens: [],
+            deletion_policy: .Permanent,
+            versioning_style: .TimestampFolder,
+            versioning_folder: "",
+            small_file_threshold_kib: 1024,
+            max_large_file_workers: 2,
+            cleanup_temp_files: true,
+        }
+        let plans = do_compare(GuiCompareRequest { job: job.clone() })?
+        assert plans.len() == 1
+        assert plans[0].copy_to_right_count == 1
+        assert plans[0].delete_right_count == 1
+        let live = Shared.new_mutex<fairsync.core.TelemetrySnapshot>(fairsync.core.TelemetrySnapshot {})
+        defer Shared.release_mutex(move live)
+        let updates = Shared.new_mutex<std.VecDeque<GuiUpdate>>(std.VecDeque.with_capacity<GuiUpdate>(16))
+        defer Shared.release_mutex(move updates)
+        let cancel = Shared.new_mutex<bool>(false)
+        defer Shared.release_mutex(move cancel)
+        let snap = do_sync(GuiSyncRequest { job, plans }, live, updates, cancel)?
+        assert snap.files_completed == 1
+        assert std.sys.Fs.read_text("/right/a.txt")? == "hi"
+        assert !std.sys.Fs.exists("/right/old.txt")?
+    }
+}
+
+test "gui update queue is bounded" {
+    let updates = Shared.new_mutex<std.VecDeque<GuiUpdate>>(std.VecDeque.with_capacity<GuiUpdate>(16))
+    defer Shared.release_mutex(move updates)
+    let n: u64 = 0
+    while n < MAX_PENDING_UPDATES + 200 {
+        push_log(updates, "queued log")
+        n += 1
+    }
+    let len = Shared.with_mutex(updates, { q => q.len() })
+    assert len == MAX_PENDING_UPDATES
+}

@@ -1,0 +1,177 @@
+namespace fairsync.gui
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EndpointKind {
+    Local
+    GoogleDrive
+}
+
+@derive(std.Json)
+pub struct EndpointConfig {
+    pub kind: EndpointKind = .Local
+    pub local_path: str = ""
+    pub gdrive_account: str = "default"
+    pub gdrive_folder_id: str = "root"
+}
+
+pub fn EndpointConfig.local(path: str) -> EndpointConfig {
+    EndpointConfig {
+        kind: EndpointKind.Local,
+        local_path: path.clone(),
+        gdrive_account: "default",
+        gdrive_folder_id: "root",
+    }
+}
+
+@derive(std.Json)
+pub struct FolderPairConfig {
+    pub left: EndpointConfig
+    pub right: EndpointConfig
+}
+
+pub fn FolderPairConfig.default() -> FolderPairConfig {
+    FolderPairConfig {
+        left: EndpointConfig.local(""),
+        right: EndpointConfig.local(""),
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PolicyKind {
+    AutoMax
+    Balanced
+    Fixed
+}
+
+@derive(std.Json)
+pub struct SyncJobProfile {
+    pub name: str
+    pub pairs: Vec<FolderPairConfig>
+    pub sync_mode: fairsync.core.SyncMode
+    pub compare_mode: fairsync.core.CompareMode
+    pub policy_kind: PolicyKind
+    pub balanced_cpu_pct: f32
+    pub fixed_workers: u64
+    pub exclude_globs: str
+    pub include_globs: str
+    pub ignore_hidden: bool
+    pub custom_pair_id: str = ""
+    pub deletion_policy: fairsync.core.DeletionPolicy = .Permanent
+    pub versioning_style: fairsync.core.VersioningStyle = .TimestampFolder
+    pub versioning_folder: str = ""
+}
+
+@derive(std.Json)
+pub struct AppSettings {
+    pub dark_mode: bool = true
+    pub mtime_tolerance_secs: i64 = 2
+    pub small_file_threshold_kib: u64 = 1024
+    pub max_large_file_workers: u64 = 4
+    pub cleanup_temp_files: bool = true
+    pub ignore_google_workspace_docs: bool = true
+    pub custom_db_path: str = ""
+}
+
+pub fn AppSettings.default() -> AppSettings {
+    AppSettings {}
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let base = match xdg {
+        .Some(x) => if x.is_empty() {
+            let h = std.sys.Env.var("HOME")
+            let home = match h {
+                .Some(v) => if v.is_empty() { "/tmp" } else { v.clone() },
+                .None => "/tmp",
+            }
+            std.path.join_in(std.path.host_flavor(), home, ".config")
+        } else { x.clone() },
+        .None => {
+            let h = std.sys.Env.var("HOME")
+            let home = match h {
+                .Some(v) => if v.is_empty() { "/tmp" } else { v.clone() },
+                .None => "/tmp",
+            }
+            std.path.join_in(std.path.host_flavor(), home, ".config")
+        },
+    }
+    std.path.join_in(std.path.host_flavor(), base, "fairsync")
+}
+
+pub fn settings_file_path() -> str needs { std.sys.Env } {
+    std.path.join_in(std.path.host_flavor(), config_dir(), "settings.json")
+}
+
+pub fn jobs_file_path() -> str needs { std.sys.Env } {
+    std.path.join_in(std.path.host_flavor(), config_dir(), "jobs.json")
+}
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    let base = match xdg {
+        .Some(x) => if x.is_empty() {
+            let h = std.sys.Env.var("HOME")
+            let home = match h {
+                .Some(v) => if v.is_empty() { "/tmp" } else { v.clone() },
+                .None => "/tmp",
+            }
+            std.path.join_in(std.path.host_flavor(), home, ".local/share")
+        } else { x.clone() },
+        .None => {
+            let h = std.sys.Env.var("HOME")
+            let home = match h {
+                .Some(v) => if v.is_empty() { "/tmp" } else { v.clone() },
+                .None => "/tmp",
+            }
+            std.path.join_in(std.path.host_flavor(), home, ".local/share")
+        },
+    }
+    let dir = std.path.join_in(std.path.host_flavor(), base, "fairsync")
+    std.path.join_in(std.path.host_flavor(), dir, "state.db")
+}
+
+pub fn load_settings() -> AppSettings needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_file_path()
+    let ex = try { std.sys.Fs.exists(path)? } catch { _ => return AppSettings.default() }
+    if !ex { return AppSettings.default() }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return AppSettings.default() }
+    let decoded: Option<AppSettings> = try { .Some(std.json.decode<AppSettings>(raw)?) } catch { _ => .None }
+    match decoded {
+        .Some(s) => s,
+        .None => AppSettings.default(),
+    }
+}
+
+pub fn save_settings(settings: AppSettings) needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_file_path()
+    let dir = config_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let json = std.json.encode_pretty<AppSettings>(settings)
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(json))? } catch { _ => () }
+}
+
+pub fn load_profiles() -> Vec<SyncJobProfile> needs { std.sys.Fs, std.sys.Env } {
+    let path = jobs_file_path()
+    let ex = try { std.sys.Fs.exists(path)? } catch { _ => return [] }
+    if !ex { return [] }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return [] }
+    let decoded: Option<Vec<SyncJobProfile>> = try { .Some(std.json.decode<Vec<SyncJobProfile>>(raw)?) } catch { _ => .None }
+    match decoded {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+pub fn save_profiles(profiles: Vec<SyncJobProfile>) needs { std.sys.Fs, std.sys.Env } {
+    let path = jobs_file_path()
+    let dir = config_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let json = std.json.encode_pretty<Vec<SyncJobProfile>>(profiles)
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(json))? } catch { _ => () }
+}
+
+pub fn resolve_db_path(custom: str) -> str needs { std.sys.Env } {
+    let t = custom.trim()
+    if t.is_empty() { default_db_path() } else { t.clone() }
+}

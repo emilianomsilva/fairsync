@@ -1,0 +1,198 @@
+namespace fairsync.core
+
+/// Synchronization strategy between Left (source) and Right (destination).
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncMode {
+    Mirror
+    Update
+    Copy
+    TwoWay
+}
+
+/// How two files with the same relative path are compared.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompareMode {
+    TimeAndSize
+    SizeOnly
+    ContentHash
+}
+
+/// Supported hash algorithms.
+@derive(Copy, Eq, Show, std.Json)
+pub enum HashAlgo {
+    Sha256
+    Blake3
+    Md5
+}
+
+/// Strategy for resolving TwoWay sync conflicts automatically.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConflictResolve {
+    None
+    PreferNewer
+    PreferOlder
+    PreferLarger
+    PreferSmaller
+    PreferLeft
+    PreferRight
+}
+
+/// Type of filesystem entry.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EntryKind {
+    File
+    Directory
+    Symlink
+}
+
+/// Normalized metadata for a file or directory on any backend.
+@derive(Eq, std.Json)
+pub struct FileEntry {
+    /// Relative path from sync root using forward slashes, no leading/trailing slash.
+    pub rel_path: str
+    pub kind: EntryKind
+    pub size: u64
+    /// Modification time in nanoseconds since UNIX epoch.
+    pub mtime_ns: i64
+    /// Optional content hash (lowercase hex).
+    pub hash: Option<str>
+    /// Backend-specific identifier (e.g. Google Drive fileId).
+    pub remote_id: Option<str>
+}
+
+/// Action planned for a single relative path.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncAction {
+    CreateDirRight
+    CreateDirLeft
+    CopyToRight
+    CopyToLeft
+    DeleteRight
+    DeleteLeft
+    Conflict
+    Skip
+}
+
+/// A single planned operation in a SyncPlan.
+@derive(Eq, std.Json)
+pub struct PlannedOp {
+    pub rel_path: str
+    pub action: SyncAction
+    pub left: Option<FileEntry>
+    pub right: Option<FileEntry>
+    pub bytes_to_transfer: u64
+}
+
+/// Summary statistics and operations produced by the planner.
+@derive(Eq, std.Json)
+pub struct SyncPlan {
+    pub ops: Vec<PlannedOp>
+    pub copy_to_right_count: u64
+    pub copy_to_left_count: u64
+    pub delete_right_count: u64
+    pub delete_left_count: u64
+    pub dir_create_count: u64
+    pub conflict_count: u64
+    pub unchanged_count: u64
+    pub total_bytes_to_transfer: u64
+}
+
+pub fn SyncPlan.new() -> SyncPlan {
+    SyncPlan {
+        ops: [],
+        copy_to_right_count: 0,
+        copy_to_left_count: 0,
+        delete_right_count: 0,
+        delete_left_count: 0,
+        dir_create_count: 0,
+        conflict_count: 0,
+        unchanged_count: 0,
+        total_bytes_to_transfer: 0,
+    }
+}
+
+/// Returns only actionable operations (excluding Skip).
+pub fn SyncPlan.actionable_ops(p: SyncPlan) -> Vec<PlannedOp> {
+    let out = Vec.with_capacity(p.ops.len())
+    for op in p.ops {
+        if op.action != SyncAction.Skip {
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+/// How deleted or overwritten files are handled.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeletionPolicy {
+    Permanent
+    Versioning
+}
+
+/// Naming scheme for archived file versions.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VersioningStyle {
+    Replace
+    TimestampFolder
+    TimestampFile
+}
+
+/// Configuration for a synchronization run.
+pub struct SyncConfig {
+    pub pair_id: str
+    pub mode: SyncMode
+    pub compare: CompareMode
+    pub mtime_tolerance_secs: i64
+    pub dry_run: bool
+    pub cleanup_temp_files: bool
+    pub deletion_policy: DeletionPolicy
+    pub versioning_style: VersioningStyle
+    pub versioning_folder: Option<str>
+    /// Abort before making changes if total planned deletions exceed this limit.
+    pub max_delete: Option<u64>
+    /// Call fsync on temp files and parent directories before/after atomic rename.
+    pub fsync_on_write: bool
+    /// Skip symlinks during scan/transfer instead of following them.
+    pub skip_symlinks: bool
+    /// Verify content hash on destination after transferring each file.
+    pub verify_checksum: bool
+    /// Move deleted Google Drive files to Trash instead of permanently deleting them.
+    pub use_trash: bool
+    /// Conflict resolution strategy for TwoWay mode.
+    pub conflict_resolve: ConflictResolve
+    /// Hash algorithm used for ContentHash compare, verification, and rename tracking.
+    pub hash_algo: HashAlgo
+    /// Optional aggregate transfer bandwidth cap in bytes per second.
+    pub bwlimit_bps: Option<u64>
+    /// Preserve POSIX permission bits (mode & 0o7777) on local copies via fchmod.
+    pub preserve_perms: bool
+    /// Detect renamed/moved files (same size + hash) instead of delete + re-copy.
+    pub track_renames: bool
+    /// Use block-level delta updates for large modified local files (writes changed blocks only).
+    pub delta_transfer: bool
+}
+
+pub fn SyncConfig.default() -> SyncConfig {
+    SyncConfig {
+        pair_id: "default",
+        mode: SyncMode.Mirror,
+        compare: CompareMode.TimeAndSize,
+        mtime_tolerance_secs: 2,
+        dry_run: false,
+        cleanup_temp_files: true,
+        deletion_policy: DeletionPolicy.Permanent,
+        versioning_style: VersioningStyle.TimestampFolder,
+        versioning_folder: Option.None,
+        max_delete: Option.None,
+        fsync_on_write: false,
+        skip_symlinks: true,
+        verify_checksum: false,
+        use_trash: false,
+        conflict_resolve: ConflictResolve.None,
+        hash_algo: HashAlgo.Sha256,
+        bwlimit_bps: Option.None,
+        preserve_perms: false,
+        track_renames: false,
+        delta_transfer: false,
+    }
+}

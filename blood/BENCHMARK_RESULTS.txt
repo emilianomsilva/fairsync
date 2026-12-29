@@ -1,0 +1,20 @@
+small_2000_copy_w4:
+  rust : 0.783s, 0.674s, 0.672s, 0.678s, 0.676s  median=0.676s
+  blood: 0.103s, 0.120s, 0.107s, 0.108s, 0.113s  median=0.108s
+  blood/rust speedup: 6.26x
+small_2000_checksum_w4:
+  rust : 1.122s, 1.073s, 1.325s, 1.111s, 1.109s  median=1.111s
+  blood: 0.389s, 0.463s, 0.363s, 0.373s, 0.346s  median=0.373s
+  blood/rust speedup: 2.98x
+small_2000_copy_auto:
+  rust : 0.683s, 0.688s, 0.694s, 0.693s, 0.692s  median=0.692s
+  blood: 0.126s, 0.130s, 0.126s, 0.129s, 0.126s  median=0.126s
+  blood/rust speedup: 5.47x
+large_1gib_copy_w4:
+  rust : 1.603s, 0.910s, 0.795s, 0.814s, 0.786s  median=0.814s
+  blood: 0.426s, 0.372s, 0.374s, 0.375s, 0.360s  median=0.374s
+  blood/rust speedup: 2.17x
+large_1gib_copy_auto:
+  rust : 0.754s, 0.801s, 0.760s, 3.852s, 2.616s  median=0.801s
+  blood: 0.386s, 0.364s, 0.389s, 0.641s, 0.363s  median=0.386s
+  blood/rust speedup: 2.07x

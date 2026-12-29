@@ -1,0 +1,411 @@
+namespace fairsync.core
+
+/// Computes a deterministic SyncPlan from scanned left & right entries.
+/// Operations are ordered: directory creations top-down, transfers, deletions deepest-first, others.
+pub fn build_plan(
+    left_entries: [FileEntry],
+    right_entries: [FileEntry],
+    prev_state: Option<Map<str, SyncedEntryState>>,
+    config: SyncConfig,
+) -> SyncPlan {
+    let left_map: Map<str, FileEntry> = Map.with_capacity(left_entries.len())
+    for e in left_entries {
+        left_map.insert(e.rel_path.clone(), e.clone())
+    }
+    let right_map: Map<str, FileEntry> = Map.with_capacity(right_entries.len())
+    for e in right_entries {
+        right_map.insert(e.rel_path.clone(), e.clone())
+    }
+
+    let all_paths: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in left_entries {
+        all_paths.insert(e.rel_path.clone())
+    }
+    for e in right_entries {
+        all_paths.insert(e.rel_path.clone())
+    }
+    let ordered = all_paths.to_vec_cloned()
+
+    let plan = SyncPlan.new()
+    let dir_creates: Vec<PlannedOp> = []
+    let transfers: Vec<PlannedOp> = []
+    let deletes: Vec<PlannedOp> = []
+    let others: Vec<PlannedOp> = []
+
+    for path in ordered {
+        let l_opt = left_map.get_cloned(path.clone())
+        let r_opt = right_map.get_cloned(path.clone())
+        let prev_opt: Option<SyncedEntryState> = match prev_state {
+            Option.Some(m) => m.get_cloned(path.clone()),
+            Option.None => Option<SyncedEntryState>.None,
+        }
+
+        let action = decide_action(l_opt, r_opt, prev_opt, config)
+        let bytes = match action {
+            SyncAction.CopyToRight => option_size(l_opt.clone()),
+            SyncAction.CopyToLeft => option_size(r_opt.clone()),
+            _ => 0,
+        }
+
+        match action {
+            SyncAction.CopyToRight => {
+                plan.copy_to_right_count += 1
+                plan.total_bytes_to_transfer += bytes
+            }
+            SyncAction.CopyToLeft => {
+                plan.copy_to_left_count += 1
+                plan.total_bytes_to_transfer += bytes
+            }
+            SyncAction.DeleteRight => plan.delete_right_count += 1,
+            SyncAction.DeleteLeft => plan.delete_left_count += 1,
+            SyncAction.CreateDirRight | SyncAction.CreateDirLeft => plan.dir_create_count += 1,
+            SyncAction.Conflict => plan.conflict_count += 1,
+            SyncAction.Skip => plan.unchanged_count += 1,
+        }
+
+        let op = PlannedOp {
+            rel_path: path.clone(),
+            action,
+            left: l_opt.clone(),
+            right: r_opt.clone(),
+            bytes_to_transfer: bytes,
+        }
+
+        match action {
+            SyncAction.CreateDirRight | SyncAction.CreateDirLeft => dir_creates.push(move op),
+            SyncAction.CopyToRight | SyncAction.CopyToLeft => transfers.push(move op),
+            SyncAction.DeleteRight | SyncAction.DeleteLeft => deletes.push(move op),
+            SyncAction.Conflict | SyncAction.Skip => others.push(move op),
+        }
+    }
+
+    // Deletions must run deepest-first so directories are empty when removed.
+    deletes.sort_by { a, b =>
+        let a_is_dir = op_is_dir(a)
+        let b_is_dir = op_is_dir(b)
+        if a_is_dir != b_is_dir {
+            if a_is_dir { std.Ordering.Greater } else { std.Ordering.Less }
+        } else {
+            b.rel_path.len().cmp(a.rel_path.len())
+        }
+    }
+
+    for op in move dir_creates { plan.ops.push(move op) }
+    for op in move transfers { plan.ops.push(move op) }
+    for op in move deletes { plan.ops.push(move op) }
+    for op in move others { plan.ops.push(move op) }
+    plan
+}
+
+priv fn option_size(e: Option<FileEntry>) -> u64 {
+    match e {
+        Option.Some(f) => f.size,
+        Option.None => 0,
+    }
+}
+
+priv fn op_is_dir(op: PlannedOp) -> bool {
+    if op.right is .Some(r) {
+        return r.kind == EntryKind.Directory
+    }
+    if op.left is .Some(l) {
+        return l.kind == EntryKind.Directory
+    }
+    false
+}
+
+priv fn decide_action(
+    left: Option<FileEntry>,
+    right: Option<FileEntry>,
+    prev: Option<SyncedEntryState>,
+    config: SyncConfig,
+) -> SyncAction {
+    match (left, right) {
+        (Option.Some(l), Option.None) => match config.mode {
+            SyncMode.Mirror | SyncMode.Update | SyncMode.Copy => {
+                if l.kind == EntryKind.Directory {
+                    SyncAction.CreateDirRight
+                } else {
+                    SyncAction.CopyToRight
+                }
+            }
+            SyncMode.TwoWay => {
+                if prev is .Some(p)
+                    && p.right_size is .Some(_)
+                    && !entry_changed_from_prev_left(l, p, config)
+                {
+                    return SyncAction.DeleteLeft
+                }
+                if l.kind == EntryKind.Directory {
+                    SyncAction.CreateDirRight
+                } else {
+                    SyncAction.CopyToRight
+                }
+            }
+        },
+        (Option.None, Option.Some(r)) => match config.mode {
+            SyncMode.Mirror => SyncAction.DeleteRight,
+            SyncMode.Update | SyncMode.Copy => SyncAction.Skip,
+            SyncMode.TwoWay => {
+                if prev is .Some(p)
+                    && p.left_size is .Some(_)
+                    && !entry_changed_from_prev_right(r, p, config)
+                {
+                    return SyncAction.DeleteRight
+                }
+                if r.kind == EntryKind.Directory {
+                    SyncAction.CreateDirLeft
+                } else {
+                    SyncAction.CopyToLeft
+                }
+            }
+        },
+        (Option.Some(l), Option.Some(r)) => {
+            if l.kind == EntryKind.Directory && r.kind == EntryKind.Directory {
+                return SyncAction.Skip
+            }
+            if l.kind != r.kind {
+                return SyncAction.Conflict
+            }
+            if entries_equal(l, r, config) {
+                return SyncAction.Skip
+            }
+            let tol_ns = config.mtime_tolerance_secs.saturating_mul(1_000_000_000)
+            match config.mode {
+                SyncMode.Mirror | SyncMode.Copy => SyncAction.CopyToRight,
+                SyncMode.Update => {
+                    if l.mtime_ns > r.mtime_ns.saturating_add(tol_ns) || l.size != r.size {
+                        if r.mtime_ns > l.mtime_ns.saturating_add(tol_ns) {
+                            SyncAction.Skip
+                        } else {
+                            SyncAction.CopyToRight
+                        }
+                    } else {
+                        SyncAction.Skip
+                    }
+                }
+                SyncMode.TwoWay => {
+                    if prev is .Some(p) {
+                        let l_changed = entry_changed_from_prev_left(l, p, config)
+                        let r_changed = entry_changed_from_prev_right(r, p, config)
+                        if l_changed && !r_changed {
+                            SyncAction.CopyToRight
+                        } else if !l_changed && r_changed {
+                            SyncAction.CopyToLeft
+                        } else if l_changed && r_changed {
+                            resolve_twoway_conflict(l, r, config.conflict_resolve)
+                        } else {
+                            SyncAction.Skip
+                        }
+                    } else if l.mtime_ns > r.mtime_ns.saturating_add(tol_ns) {
+                        SyncAction.CopyToRight
+                    } else if r.mtime_ns > l.mtime_ns.saturating_add(tol_ns) {
+                        SyncAction.CopyToLeft
+                    } else {
+                        resolve_twoway_conflict(l, r, config.conflict_resolve)
+                    }
+                }
+            }
+        }
+        (Option.None, Option.None) => SyncAction.Skip,
+    }
+}
+
+priv fn resolve_twoway_conflict(l: FileEntry, r: FileEntry, policy: ConflictResolve) -> SyncAction {
+    match policy {
+        ConflictResolve.None => SyncAction.Conflict,
+        ConflictResolve.PreferLeft => SyncAction.CopyToRight,
+        ConflictResolve.PreferRight => SyncAction.CopyToLeft,
+        ConflictResolve.PreferNewer => {
+            if l.mtime_ns > r.mtime_ns {
+                SyncAction.CopyToRight
+            } else if r.mtime_ns > l.mtime_ns {
+                SyncAction.CopyToLeft
+            } else {
+                SyncAction.Conflict
+            }
+        }
+        ConflictResolve.PreferOlder => {
+            if l.mtime_ns < r.mtime_ns {
+                SyncAction.CopyToRight
+            } else if r.mtime_ns < l.mtime_ns {
+                SyncAction.CopyToLeft
+            } else {
+                SyncAction.Conflict
+            }
+        }
+        ConflictResolve.PreferLarger => {
+            if l.size > r.size {
+                SyncAction.CopyToRight
+            } else if r.size > l.size {
+                SyncAction.CopyToLeft
+            } else {
+                SyncAction.Conflict
+            }
+        }
+        ConflictResolve.PreferSmaller => {
+            if l.size < r.size {
+                SyncAction.CopyToRight
+            } else if r.size < l.size {
+                SyncAction.CopyToLeft
+            } else {
+                SyncAction.Conflict
+            }
+        }
+    }
+}
+
+priv fn entries_equal(a: FileEntry, b: FileEntry, config: SyncConfig) -> bool {
+    match config.compare {
+        CompareMode.SizeOnly => a.size == b.size,
+        CompareMode.TimeAndSize => {
+            if a.size != b.size { return false }
+            let tol_ns = config.mtime_tolerance_secs.saturating_mul(1_000_000_000)
+            let diff = std.i64.abs(a.mtime_ns.saturating_sub(b.mtime_ns))
+            diff <= tol_ns
+        }
+        CompareMode.ContentHash => {
+            if a.size != b.size { return false }
+            match (a.hash, b.hash) {
+                (Option.Some(ha), Option.Some(hb)) => ha == hb,
+                _ => false,
+            }
+        }
+    }
+}
+
+priv fn entry_changed_from_prev_left(
+    l: FileEntry,
+    p: SyncedEntryState,
+    config: SyncConfig,
+) -> bool {
+    let tol_ns = config.mtime_tolerance_secs.saturating_mul(1_000_000_000)
+    if p.left_size is .Some(sz) {
+        if sz != l.size { return true }
+    } else {
+        return true
+    }
+    if l.hash is .Some(h1) && p.left_hash is .Some(h2) {
+        return h1 != h2
+    }
+    match p.left_mtime_ns {
+        Option.Some(pm) => std.i64.abs(l.mtime_ns.saturating_sub(pm)) > tol_ns,
+        Option.None => true,
+    }
+}
+
+priv fn entry_changed_from_prev_right(
+    r: FileEntry,
+    p: SyncedEntryState,
+    config: SyncConfig,
+) -> bool {
+    let tol_ns = config.mtime_tolerance_secs.saturating_mul(1_000_000_000)
+    if p.right_size is .Some(sz) {
+        if sz != r.size { return true }
+    } else {
+        return true
+    }
+    if r.hash is .Some(h1) && p.right_hash is .Some(h2) {
+        return h1 != h2
+    }
+    match p.right_mtime_ns {
+        Option.Some(pm) => std.i64.abs(r.mtime_ns.saturating_sub(pm)) > tol_ns,
+        Option.None => true,
+    }
+}
+
+priv fn file(move path: str, size: u64, mtime_s: i64) -> FileEntry {
+    FileEntry {
+        rel_path: path,
+        kind: EntryKind.File,
+        size,
+        mtime_ns: mtime_s.saturating_mul(1_000_000_000),
+        hash: Option.None,
+        remote_id: Option.None,
+    }
+}
+
+test "mirror_copies_and_deletes" {
+    let left: Vec<FileEntry> = [file("a.txt", 10, 100), file("b.txt", 20, 200)]
+    let right: Vec<FileEntry> = [file("a.txt", 10, 100), file("old.txt", 5, 50)]
+    let cfg = SyncConfig { mode: SyncMode.Mirror, ..SyncConfig.default() }
+    let plan = build_plan(left, right, Option.None, cfg)
+    assert plan.copy_to_right_count == 1
+    assert plan.delete_right_count == 1
+    assert plan.unchanged_count == 1
+    assert plan.total_bytes_to_transfer == 20
+}
+
+test "twoway_detects_deletion_and_conflict" {
+    let prev = Map.new()
+    prev.insert(
+        "deleted_on_right.txt",
+        SyncedEntryState {
+            rel_path: "deleted_on_right.txt",
+            left_size: .Some(10),
+            left_mtime_ns: .Some(100_000_000_000),
+            left_hash: .None,
+            right_size: .Some(10),
+            right_mtime_ns: .Some(100_000_000_000),
+            right_hash: .None,
+            drive_file_id: .None,
+        },
+    )
+    prev.insert(
+        "conflict.txt",
+        SyncedEntryState {
+            rel_path: "conflict.txt",
+            left_size: .Some(10),
+            left_mtime_ns: .Some(100_000_000_000),
+            left_hash: .None,
+            right_size: .Some(10),
+            right_mtime_ns: .Some(100_000_000_000),
+            right_hash: .None,
+            drive_file_id: .None,
+        },
+    )
+    let left: Vec<FileEntry> = [file("deleted_on_right.txt", 10, 100), file("conflict.txt", 12, 110)]
+    let right: Vec<FileEntry> = [file("conflict.txt", 15, 120)]
+    let cfg = SyncConfig { mode: SyncMode.TwoWay, ..SyncConfig.default() }
+    let plan = build_plan(left, right, .Some(prev), cfg)
+    assert plan.delete_left_count == 1
+    assert plan.conflict_count == 1
+}
+
+test "twoway_conflict_resolve_strategies" {
+    let prev = Map.new()
+    prev.insert(
+        "c.txt",
+        SyncedEntryState {
+            rel_path: "c.txt",
+            left_size: .Some(10),
+            left_mtime_ns: .Some(100_000_000_000),
+            left_hash: .None,
+            right_size: .Some(10),
+            right_mtime_ns: .Some(100_000_000_000),
+            right_hash: .None,
+            drive_file_id: .None,
+        },
+    )
+    let left: Vec<FileEntry> = [file("c.txt", 12, 110)]
+    let right: Vec<FileEntry> = [file("c.txt", 25, 120)]
+
+    let p_newer = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferNewer, ..SyncConfig.default() })
+    assert p_newer.copy_to_left_count == 1 && p_newer.conflict_count == 0
+    let p_older = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferOlder, ..SyncConfig.default() })
+    assert p_older.copy_to_right_count == 1 && p_older.conflict_count == 0
+    let p_larger = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferLarger, ..SyncConfig.default() })
+    assert p_larger.copy_to_left_count == 1 && p_larger.conflict_count == 0
+    let p_smaller = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferSmaller, ..SyncConfig.default() })
+    assert p_smaller.copy_to_right_count == 1 && p_smaller.conflict_count == 0
+    let p_left = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferLeft, ..SyncConfig.default() })
+    assert p_left.copy_to_right_count == 1 && p_left.conflict_count == 0
+    let p_right = build_plan(left, right, .Some(prev.clone()), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferRight, ..SyncConfig.default() })
+    assert p_right.copy_to_left_count == 1 && p_right.conflict_count == 0
+
+    // Ties remain Conflict so data is never silently overwritten.
+    let tie_l: Vec<FileEntry> = [file("c.txt", 12, 120)]
+    let tie_r: Vec<FileEntry> = [file("c.txt", 15, 120)]
+    let p_tie = build_plan(tie_l, tie_r, .Some(prev), SyncConfig { mode: SyncMode.TwoWay, conflict_resolve: .PreferNewer, ..SyncConfig.default() })
+    assert p_tie.conflict_count == 1
+}

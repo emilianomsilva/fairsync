@@ -1,0 +1,30 @@
+namespace fairsync.core
+
+/// Shareable cooperative cancellation flag usable across tasks and UI threads.
+pub struct CancelFlag {
+    state: Shared<Mutex<bool>>
+}
+
+pub fn CancelFlag.new() -> CancelFlag {
+    CancelFlag { state: Shared.new_mutex<bool>(false) }
+}
+
+pub fn CancelFlag.from_shared(move state: Shared<Mutex<bool>>) -> CancelFlag {
+    CancelFlag { state }
+}
+
+pub fn CancelFlag.share(c: CancelFlag) -> CancelFlag {
+    CancelFlag { state: c.state.share() }
+}
+
+pub fn CancelFlag.release(move c: CancelFlag) {
+    Shared.release_mutex(move c.state)
+}
+
+pub fn CancelFlag.cancel(c: CancelFlag) {
+    Shared.with_mutex(c.state, { s => s = true })
+}
+
+pub fn CancelFlag.is_cancelled(c: CancelFlag) -> bool {
+    Shared.with_mutex(c.state, { s => s })
+}

@@ -1,0 +1,9 @@
+namespace fairsync.gui
+
+/// Native window-controller bridge (see `window_controls.c`). Returns 1 when the host
+/// accepted the request and 0 when the cached host does not provide the entry point.
+pub shareable extern service WindowControlSys {
+    fn fairsync_window_minimize(host: u64) -> u64 = "fairsync_window_minimize";
+    fn fairsync_window_toggle_maximize(host: u64) -> u64 = "fairsync_window_toggle_maximize";
+    fn fairsync_window_pick_folder(slot: u64) -> u64 = "fairsync_window_pick_folder";
+}

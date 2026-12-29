@@ -1,0 +1,1942 @@
+namespace fairsync.core
+
+const MAX_RETRIES: u32 = 4
+const LARGE_POLL_MS: u64 = 4
+/// Staging leftovers newer than this may belong to a concurrent slow run.
+const STALE_TEMP_AGE_NS: i64 = 10 * 60 * 1_000_000_000
+
+/// High-level orchestrator that scans two backends, plans operations and executes transfers.
+pub struct SyncEngine {
+    pub config: SyncConfig
+    pub scheduler: SchedulerConfig
+    pub filter: FilterRules
+    pub state_db: Option<StateDb>
+}
+
+pub fn SyncEngine.new(
+    move config: SyncConfig,
+    move scheduler: SchedulerConfig,
+    move filter: FilterRules,
+    move state_db: Option<StateDb>,
+) -> SyncEngine {
+    SyncEngine { config, scheduler, filter, state_db }
+}
+
+pub fn SyncEngine.release(move e: SyncEngine) needs { std.sys.Fs } {
+    match move e.state_db {
+        Option.Some(db) => db.close(),
+        Option.None => (),
+    }
+}
+
+/// Scans both sides in parallel and builds a SyncPlan.
+pub fn SyncEngine.compare(
+    engine: SyncEngine,
+    left: Backend,
+    right: Backend,
+    events: EventBus,
+    cancel: CancelFlag,
+) -> (Vec<FileEntry>, Vec<FileEntry>, SyncPlan) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { FairSyncError } {
+    if backend_local_root(left) is .Some(lr) && backend_local_root(right) is .Some(rr) {
+        check_overlapping_roots(lr, rr)?
+    }
+    let lname = backend_name(left)
+    let rname = backend_name(right)
+    EventBus.emit(events, SyncEvent.ScanStarted { side: lname.clone() })
+    EventBus.emit(events, SyncEvent.ScanStarted { side: rname.clone() })
+
+    let results = scope {
+        let t1 = fork {
+            let b = backend_share(left)
+            defer backend_release(move b)
+            backend_scan_opts(b, engine.filter, cancel, engine.config.skip_symlinks)?
+        }
+        let t2 = fork {
+            let b = backend_share(right)
+            defer backend_release(move b)
+            backend_scan_opts(b, engine.filter, cancel, engine.config.skip_symlinks)?
+        }
+        let r1 = std.tasks.Task.join(move t1)
+        let r2 = std.tasks.Task.join(move t2)
+        (r1, r2)
+    }
+    let left_entries = results.0?
+    let right_entries = results.1?
+
+    EventBus.emit(events, SyncEvent.ScanFinished { side: lname, total_items: left_entries.len() })
+    EventBus.emit(events, SyncEvent.ScanFinished { side: rname, total_items: right_entries.len() })
+
+    if engine.config.compare == CompareMode.ContentHash {
+        let right_sizes: Map<str, u64> = Map.with_capacity(right_entries.len())
+        for e in right_entries {
+            if e.kind == EntryKind.File {
+                right_sizes.insert(e.rel_path.clone(), e.size)
+            }
+        }
+        let candidates: std.BTreeSet<str> = std.BTreeSet.new()
+        for e in left_entries {
+            if e.kind == EntryKind.File {
+                if right_sizes.lookup_str(e.rel_path) is .Some(rsz) && rsz == e.size {
+                    candidates.insert(e.rel_path.clone())
+                }
+            }
+        }
+        let hash_res = scope {
+            let hl = fork {
+                let b = backend_share(left)
+                defer backend_release(move b)
+                let db_opt: Option<StateDb> = match engine.state_db { .Some(d) => .Some(d.share()), .None => .None }
+                defer { if move db_opt is .Some(d) { d.close() } }
+                let ents = left_entries.clone()
+                populate_missing_hashes(b, db_opt, mut ents, candidates, engine.config.hash_algo, engine.scheduler.max_workers, cancel)?
+                ents
+            }
+            let hr = fork {
+                let b = backend_share(right)
+                defer backend_release(move b)
+                let db_opt: Option<StateDb> = match engine.state_db { .Some(d) => .Some(d.share()), .None => .None }
+                defer { if move db_opt is .Some(d) { d.close() } }
+                let ents = right_entries.clone()
+                populate_missing_hashes(b, db_opt, mut ents, candidates, engine.config.hash_algo, engine.scheduler.max_workers, cancel)?
+                ents
+            }
+            (std.tasks.Task.join(move hl), std.tasks.Task.join(move hr))
+        }
+        left_entries = hash_res.0?
+        right_entries = hash_res.1?
+    }
+
+    let prev_state: Option<Map<str, SyncedEntryState>> = if engine.config.mode == SyncMode.TwoWay {
+        if engine.state_db is .Some(db) {
+            .Some(db.load_sync_state(engine.config.pair_id)?)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let plan = build_plan(left_entries, right_entries, prev_state, engine.config)
+    EventBus.emit(events, SyncEvent.PlanReady {
+        files_to_transfer: plan.copy_to_right_count + plan.copy_to_left_count,
+        deletes: plan.delete_right_count + plan.delete_left_count,
+        conflicts: plan.conflict_count,
+        total_bytes: plan.total_bytes_to_transfer,
+    })
+    (left_entries, right_entries, plan)
+}
+
+priv fn populate_missing_hashes(
+    b: Backend,
+    state_db: Option<StateDb>,
+    mut entries: Vec<FileEntry>,
+    candidates: std.BTreeSet<str>,
+    algo: HashAlgo,
+    max_workers: u64,
+    cancel: CancelFlag,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { FairSyncError } {
+    let root_id = backend_name(b)
+    let is_local = backend_local_root(b) is .Some(_)
+    let use_cache = is_local && (algo == HashAlgo.Sha256 || algo == HashAlgo.Blake3)
+
+    // 1. Bulk-load cached hashes for this root in a single SQLite SELECT.
+    let cache_map: Option<Map<str, CachedHashEntry>> = if use_cache {
+        if state_db is .Some(db) {
+            .Some(db.load_hash_cache_for_root(root_id.clone())?)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let work: Vec<(u64, str, u64, i64)> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].kind == EntryKind.File
+            && entries[i].hash is .None
+            && candidates.contains(entries[i].rel_path)
+        {
+            let hit: Option<str> = match cache_map {
+                .Some(cm) => match cm.lookup_str(entries[i].rel_path) {
+                    .Some(ce) => {
+                        if ce.size == entries[i].size && ce.mtime_ns == entries[i].mtime_ns {
+                            if algo == HashAlgo.Sha256 { ce.sha256.clone() } else { ce.blake3.clone() }
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            if hit is .Some(h) {
+                entries.items.set(i, FileEntry {
+                    rel_path: entries[i].rel_path.clone(),
+                    kind: entries[i].kind,
+                    size: entries[i].size,
+                    mtime_ns: entries[i].mtime_ns,
+                    hash: .Some(h),
+                    remote_id: entries[i].remote_id.clone(),
+                })
+            } else {
+                work.push((i, entries[i].rel_path.clone(), entries[i].size, entries[i].mtime_ns))
+            }
+        }
+        i += 1
+    }
+    if work.is_empty() {
+        return ()
+    }
+
+    // 2. Hash cache misses in parallel with zero DB lock contention.
+    let workers = if max_workers < 1 { 1 } else if max_workers > 16 { 16 } else { max_workers }
+    if work.len() < workers {
+        workers = work.len()
+    }
+    let queue_init: std.VecDeque<(u64, str, u64, i64)> = std.VecDeque.with_capacity<(u64, str, u64, i64)>(work.len())
+    for item in move work {
+        queue_init.push_back(move item)
+    }
+    let queue = Shared.new_mutex<std.VecDeque<(u64, str, u64, i64)>>(move queue_init)
+    defer Shared.release_mutex(move queue)
+    let results = Shared.new_mutex<Vec<(u64, str, u64, i64, str)>>(Vec.new())
+    defer Shared.release_mutex(move results)
+    let first_err = Shared.new_mutex<Option<FairSyncError>>(.None)
+    defer Shared.release_mutex(move first_err)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            tasks.push(fork {
+                let bk = backend_share(b)
+                defer backend_release(move bk)
+                let q = queue.share()
+                defer Shared.release_mutex(move q)
+                let out = results.share()
+                defer Shared.release_mutex(move out)
+                let err_box = first_err.share()
+                defer Shared.release_mutex(move err_box)
+                let cf = cancel.share()
+                defer CancelFlag.release(move cf)
+                loop {
+                    if cf.is_cancelled() {
+                        Shared.with_mutex(err_box, { e =>
+                            if e is .None { e = .Some(FairSyncError.Cancelled) }
+                        })
+                        break
+                    }
+                    if Shared.with_mutex(err_box, { e => e is .Some(_) }) {
+                        break
+                    }
+                    let next_opt = Shared.with_mutex(q, { dq => dq.pop_front() })
+                    let (idx, rel, sz, mt) = match next_opt {
+                        .Some(v) => v,
+                        .None => break,
+                    }
+                    let res: Result<str, FairSyncError> = try {
+                        let b_cur = backend_share(bk)
+                        match move b_cur {
+                            .Local(l) => {
+                                defer LocalBackend.release(move l)
+                                .Ok(compute_hash_local_uncached(l, rel.clone(), algo, sz, cf)?)
+                            }
+                            .GDrive(g) => {
+                                defer GoogleDriveBackend.release(move g)
+                                .Ok(g.compute_hash(rel.clone(), algo)?)
+                            }
+                        }
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match res {
+                        .Ok(h) => Shared.with_mutex(out, { v => v.push((idx, rel, sz, mt, h)) }),
+                        .Err(e) => {
+                            Shared.with_mutex(err_box, { slot =>
+                                if slot is .None { slot = .Some(e) }
+                            })
+                            break
+                        }
+                    }
+                }
+            })
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let err_opt = Shared.with_mutex(first_err, { e => e.clone() })
+    if err_opt is .Some(err) {
+        fail err
+    }
+    let computed = Shared.with_mutex(results, { v => v.clone() })
+    let updates: Vec<HashCacheUpdate> = Vec.with_capacity(computed.len())
+    for (idx, rel, sz, mt, h) in computed {
+        entries.items.set(idx, FileEntry {
+            rel_path: entries[idx].rel_path.clone(),
+            kind: entries[idx].kind,
+            size: entries[idx].size,
+            mtime_ns: entries[idx].mtime_ns,
+            hash: .Some(h.clone()),
+            remote_id: entries[idx].remote_id.clone(),
+        })
+        if use_cache {
+            updates.push(HashCacheUpdate {
+                root_id: root_id.clone(),
+                rel_path: rel.clone(),
+                size: sz,
+                mtime_ns: mt,
+                digest: h.clone(),
+            })
+        }
+    }
+
+    // 3. Flush all newly computed hashes in a single SQLite transaction.
+    if use_cache && !updates.is_empty() {
+        if state_db is .Some(db) {
+            db.put_cached_hash_batch(algo, updates)?
+        }
+    }
+}
+
+priv fn path_depth(rel_path: str) -> u64 {
+    let d: u64 = 0
+    for i in 0..rel_path.len() {
+        if rel_path.byte(i) == '/' {
+            d += 1
+        }
+    }
+    d
+}
+
+priv fn detect_and_apply_renames(
+    engine: SyncEngine,
+    left: Backend,
+    right: Backend,
+    plan: SyncPlan,
+    metrics: SyncMetrics,
+    events: EventBus,
+    cancel: CancelFlag,
+) -> std.BTreeSet<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { FairSyncError } {
+    let handled: std.BTreeSet<str> = std.BTreeSet.new()
+    if !engine.config.track_renames || engine.config.mode != SyncMode.Mirror {
+        return handled
+    }
+    let del_by_size: Map<u64, Vec<FileEntry>> = Map.new()
+    let copy_candidates: Vec<FileEntry> = []
+    for op in plan.ops {
+        if op.action == SyncAction.DeleteRight {
+            if op.right is .Some(r) && r.kind == EntryKind.File && r.size > 0 {
+                let bucket: Vec<FileEntry> = match del_by_size.get_cloned(r.size) {
+                    .Some(b) => b,
+                    .None => [],
+                }
+                bucket.push(r.clone())
+                del_by_size.insert(r.size, move bucket)
+            }
+        } else if op.action == SyncAction.CopyToRight {
+            if op.left is .Some(l) && l.kind == EntryKind.File && l.size > 0 && op.right is .None {
+                copy_candidates.push(l.clone())
+            }
+        }
+    }
+    if copy_candidates.is_empty() || del_by_size.is_empty() {
+        return handled
+    }
+    // Fast local<->local path: parallel XXH64 fingerprinting + exact byte comparison on match.
+    if backend_local_root(left) is .Some(lr) && backend_local_root(right) is .Some(rr) {
+        let matched_del_paths: Vec<FileEntry> = []
+        let needed_sizes: std.BTreeSet<u64> = std.BTreeSet.new()
+        for c in copy_candidates {
+            needed_sizes.insert(c.size)
+        }
+        for sz in needed_sizes.to_vec_cloned() {
+            if del_by_size.get_cloned(sz) is .Some(bucket) {
+                for b in bucket {
+                    matched_del_paths.push(b.clone())
+                }
+            }
+        }
+        let filtered_copies: Vec<FileEntry> = []
+        for c in copy_candidates {
+            if del_by_size.get_cloned(c.size) is .Some(_) {
+                filtered_copies.push(c.clone())
+            }
+        }
+        let fp_res = scope {
+            let fl = fork {
+                let lb = backend_share(left)
+                defer backend_release(move lb)
+                let out: Map<str, u64> = Map.new()
+                if lb is .Local(l) {
+                    for e in filtered_copies {
+                        if cancel.is_cancelled() { break }
+                        let h: Option<u64> = try { .Some(compute_xxh64_local(l, e.rel_path, e.size, cancel)?) } catch { _ => .None }
+                        if h is .Some(v) { out.insert(e.rel_path.clone(), v) }
+                    }
+                }
+                out
+            }
+            let fr = fork {
+                let rb = backend_share(right)
+                defer backend_release(move rb)
+                let out: Map<str, u64> = Map.new()
+                if rb is .Local(r) {
+                    for e in matched_del_paths {
+                        if cancel.is_cancelled() { break }
+                        let h: Option<u64> = try { .Some(compute_xxh64_local(r, e.rel_path, e.size, cancel)?) } catch { _ => .None }
+                        if h is .Some(v) { out.insert(e.rel_path.clone(), v) }
+                    }
+                }
+                out
+            }
+            (std.tasks.Task.join_ok(move fl), std.tasks.Task.join_ok(move fr))
+        }
+        let l_fps = fp_res.0
+        let r_fps = fp_res.1
+        for src_entry in filtered_copies {
+            let src_fp = match l_fps.lookup_str(src_entry.rel_path) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let bucket = match del_by_size.get_cloned(src_entry.size) {
+                .Some(b) => b,
+                .None => continue,
+            }
+            let src_abs = resolve_under(lr.clone(), src_entry.rel_path)
+            let matched_old: Option<str> = .None
+            for old_entry in bucket {
+                if handled.contains(old_entry.rel_path) { continue }
+                if r_fps.lookup_str(old_entry.rel_path) is .Some(rfp) && rfp == src_fp {
+                    let old_abs = resolve_under(rr.clone(), old_entry.rel_path)
+                    let eq: bool = try { files_equal_bytes(src_abs.clone(), old_abs, src_entry.size, cancel)? } catch { _ => false }
+                    if eq {
+                        matched_old = .Some(old_entry.rel_path.clone())
+                        break
+                    }
+                }
+            }
+            if matched_old is .Some(old_path) {
+                let ren_res: Result<(), FairSyncError> = try {
+                    .Ok(backend_rename(right, old_path.clone(), src_entry.rel_path.clone())?)
+                } catch {
+                    e => .Err(e)
+                }
+                if ren_res is .Ok(()) {
+                    handled.insert(old_path.clone())
+                    handled.insert(src_entry.rel_path.clone())
+                    SyncMetrics.add_file_completed(metrics)
+                    EventBus.emit(events, SyncEvent.TransferCompleted { rel_path: src_entry.rel_path.clone(), size: 0 })
+                }
+            }
+        }
+        return handled
+    }
+    let del_hash_cache: Map<str, str> = Map.new()
+    let algo = engine.config.hash_algo
+    for src_entry in copy_candidates {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let bucket_opt = del_by_size.get_cloned(src_entry.size)
+        let bucket = match bucket_opt {
+            .Some(b) => b,
+            .None => continue,
+        }
+        let src_hash = match src_entry.hash {
+            .Some(h) => h.clone(),
+            .None => {
+                let res: Option<str> = try { .Some(backend_compute_hash(left, src_entry.rel_path, algo, cancel)?) } catch { _ => .None }
+                match res {
+                    .Some(h) => h,
+                    .None => continue,
+                }
+            }
+        }
+        let matched_old: Option<str> = .None
+        for old_entry in bucket {
+            if handled.contains(old_entry.rel_path) {
+                continue
+            }
+            let old_hash: Option<str> = if del_hash_cache.lookup_str(old_entry.rel_path) is .Some(cached) {
+                .Some(cached.clone())
+            } else if old_entry.hash is .Some(h) {
+                del_hash_cache.insert(old_entry.rel_path.clone(), h.clone())
+                .Some(h.clone())
+            } else {
+                let res: Option<str> = try { .Some(backend_compute_hash(right, old_entry.rel_path, algo, cancel)?) } catch { _ => .None }
+                if res is .Some(h) {
+                    del_hash_cache.insert(old_entry.rel_path.clone(), h.clone())
+                }
+                res
+            }
+            if old_hash is .Some(oh) && oh == src_hash {
+                matched_old = .Some(old_entry.rel_path.clone())
+                break
+            }
+        }
+        if matched_old is .Some(old_path) {
+            let ren_res: Result<(), FairSyncError> = try {
+                .Ok(backend_rename(right, old_path.clone(), src_entry.rel_path.clone())?)
+            } catch {
+                e => .Err(e)
+            }
+            if ren_res is .Ok(()) {
+                handled.insert(old_path.clone())
+                handled.insert(src_entry.rel_path.clone())
+                SyncMetrics.add_file_completed(metrics)
+                EventBus.emit(events, SyncEvent.TransferCompleted { rel_path: src_entry.rel_path.clone(), size: 0 })
+            }
+        }
+    }
+    handled
+}
+
+/// Shared runtime state used by worker and controller tasks.
+priv struct ExecShared {
+    jobs: Shared<Mutex<std.VecDeque<PlannedOp>>>
+    pending: Shared<Mutex<u64>>
+    failed_paths: Shared<Mutex<std.BTreeSet<str>>>
+    gate: AdaptiveGate
+    metrics: SyncMetrics
+    events: EventBus
+    cancel: CancelFlag
+    large_slots: Shared<Mutex<u64>>
+    large_cap: u64
+    threshold: u64
+    temp_dir: str
+    versioning_enabled: bool
+    versioning_root: str
+    versioning_style: VersioningStyle
+    run_stamp: str
+    fsync_on_write: bool
+    skip_symlinks: bool
+    preserve_perms: bool
+    delta_transfer: bool
+    verify_checksum: bool
+    hash_algo: HashAlgo
+    bw: BandwidthLimiter
+}
+
+priv fn exec_share(s: ExecShared) -> ExecShared {
+    ExecShared {
+        jobs: s.jobs.share(),
+        pending: s.pending.share(),
+        failed_paths: s.failed_paths.share(),
+        gate: s.gate.share(),
+        metrics: s.metrics.share(),
+        events: s.events.share(),
+        cancel: s.cancel.share(),
+        large_slots: s.large_slots.share(),
+        large_cap: s.large_cap,
+        threshold: s.threshold,
+        temp_dir: s.temp_dir.clone(),
+        versioning_enabled: s.versioning_enabled,
+        versioning_root: s.versioning_root.clone(),
+        versioning_style: s.versioning_style,
+        run_stamp: s.run_stamp.clone(),
+        fsync_on_write: s.fsync_on_write,
+        skip_symlinks: s.skip_symlinks,
+        preserve_perms: s.preserve_perms,
+        delta_transfer: s.delta_transfer,
+        verify_checksum: s.verify_checksum,
+        hash_algo: s.hash_algo,
+        bw: s.bw.share(),
+    }
+}
+
+priv fn exec_release(move s: ExecShared) {
+    AdaptiveGate.release(move s.gate)
+    SyncMetrics.release(move s.metrics)
+    EventBus.release(move s.events)
+    CancelFlag.release(move s.cancel)
+    BandwidthLimiter.release(move s.bw)
+    Shared.release_mutex(move s.jobs)
+    Shared.release_mutex(move s.pending)
+    Shared.release_mutex(move s.failed_paths)
+    Shared.release_mutex(move s.large_slots)
+}
+
+/// Executes a SyncPlan using the adaptive worker pool and returns final telemetry.
+pub fn SyncEngine.execute(
+    engine: SyncEngine,
+    left: Backend,
+    right: Backend,
+    plan: SyncPlan,
+    metrics: SyncMetrics,
+    events: EventBus,
+    cancel: CancelFlag,
+) -> TelemetrySnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, std.tasks.Tasks, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let temp_dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    engine.execute_in_dir(left, right, plan, temp_dir, metrics, events, cancel)?
+}
+
+pub fn SyncEngine.execute_in_dir(
+    engine: SyncEngine,
+    left: Backend,
+    right: Backend,
+    plan: SyncPlan,
+    temp_dir: str,
+    metrics: SyncMetrics,
+    events: EventBus,
+    cancel: CancelFlag,
+) -> TelemetrySnapshot needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let total_files = plan.copy_to_right_count + plan.copy_to_left_count
+    SyncMetrics.set_planned(metrics, total_files, plan.total_bytes_to_transfer)
+
+    if engine.config.dry_run {
+        let snap = SyncMetrics.snapshot(metrics)
+        EventBus.emit(events, SyncEvent.Finished { snapshot: snap.clone() })
+        return snap
+    }
+
+    // Refuse overlapping local roots before performing any writes or deletions.
+    if backend_local_root(left) is .Some(lr) && backend_local_root(right) is .Some(rr) {
+        check_overlapping_roots(lr, rr)?
+    }
+
+    // Safety guard: abort before mutating either side if planned deletions exceed --max-delete.
+    let total_deletes = plan.delete_right_count + plan.delete_left_count
+    if engine.config.max_delete is .Some(limit) && total_deletes > limit {
+        fail FairSyncError.InvalidConfig {
+            message: "Refusing to proceed: planned deletions ($total_deletes) exceed --max-delete limit ($limit)"
+        }
+    }
+
+    // Prevent concurrent TwoWay runs on the same pair_id using an OS flock file.
+    let pair_lock: Option<PairLock> = if engine.config.mode == SyncMode.TwoWay {
+        let lock_dir: str = match engine.state_db {
+            .Some(db) => match db.dir_path {
+                .Some(d) => d.clone(),
+                .None => temp_dir.clone(),
+            },
+            .None => temp_dir.clone(),
+        }
+        .Some(PairLock.acquire(lock_dir, engine.config.pair_id)?)
+    } else {
+        .None
+    }
+    defer {
+        if move pair_lock is .Some(pl) {
+            PairLock.release(move pl)
+        }
+    }
+
+    // 0. Remove stale staging leftovers from crashed/interrupted runs. Only clean
+    // local roots that this plan writes to, and use an age guard so a concurrent
+    // long-running sync on a slow destination is not disturbed.
+    if engine.config.cleanup_temp_files {
+        let now_ns = std.time.wall_ns()
+        let cutoff_ns = if now_ns > STALE_TEMP_AGE_NS { now_ns - STALE_TEMP_AGE_NS } else { 0 }
+        let writes_right = false
+        let writes_left = false
+        for op in plan.ops {
+            if op.action == SyncAction.CreateDirRight || op.action == SyncAction.CopyToRight || op.action == SyncAction.DeleteRight {
+                writes_right = true
+            } else if op.action == SyncAction.CreateDirLeft || op.action == SyncAction.CopyToLeft || op.action == SyncAction.DeleteLeft {
+                writes_left = true
+            }
+        }
+        if writes_right && backend_local_root(right) is .Some(root) {
+            let _ = cleanup_stale_temp_files(root.clone(), cutoff_ns)
+        }
+        if writes_left && backend_local_root(left) is .Some(root) {
+            let _ = cleanup_stale_temp_files(root.clone(), cutoff_ns)
+        }
+        let _ = cleanup_stale_stage_files(temp_dir, cutoff_ns)
+    }
+
+    // 1. Create directories top-down, parallelizing within each depth level.
+    let max_dir_depth: u64 = 0
+    let dir_ops: Vec<PlannedOp> = []
+    for op in plan.ops {
+        if op.action == SyncAction.CreateDirRight || op.action == SyncAction.CreateDirLeft {
+            let d = path_depth(op.rel_path)
+            if d > max_dir_depth { max_dir_depth = d }
+            dir_ops.push(op.clone())
+        }
+    }
+    if !dir_ops.is_empty() {
+        let dir_workers = if engine.scheduler.max_workers < 1 { 1 } else if engine.scheduler.max_workers > 8 { 8 } else { engine.scheduler.max_workers }
+        let depth: u64 = 0
+        while depth <= max_dir_depth {
+            if cancel.is_cancelled() {
+                fail FairSyncError.Cancelled
+            }
+            let level: Vec<PlannedOp> = []
+            for op in dir_ops {
+                if path_depth(op.rel_path) == depth {
+                    level.push(op.clone())
+                }
+            }
+            if !level.is_empty() {
+                let lw = if level.len() < dir_workers { level.len() } else { dir_workers }
+                let dq: std.VecDeque<PlannedOp> = std.VecDeque.with_capacity<PlannedOp>(level.len())
+                for op in move level { dq.push_back(move op) }
+                let q = Shared.new_mutex<std.VecDeque<PlannedOp>>(move dq)
+                defer Shared.release_mutex(move q)
+                let derr = Shared.new_mutex<Option<FairSyncError>>(.None)
+                defer Shared.release_mutex(move derr)
+                scope {
+                    let dtasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    for _ in 0..lw {
+                        dtasks.push(fork {
+                            let lb = backend_share(left)
+                            defer backend_release(move lb)
+                            let rb = backend_share(right)
+                            defer backend_release(move rb)
+                            let qq = q.share()
+                            defer Shared.release_mutex(move qq)
+                            let eb = derr.share()
+                            defer Shared.release_mutex(move eb)
+                            let cf = cancel.share()
+                            defer CancelFlag.release(move cf)
+                            loop {
+                                if cf.is_cancelled() {
+                                    Shared.with_mutex(eb, { s => if s is .None { s = .Some(FairSyncError.Cancelled) } })
+                                    break
+                                }
+                                if Shared.with_mutex(eb, { s => s is .Some(_) }) {
+                                    break
+                                }
+                                let next = Shared.with_mutex(qq, { d => d.pop_front() })
+                                let op = match next { .Some(v) => v, .None => break }
+                                let r: Result<(), FairSyncError> = try {
+                                    if op.action == SyncAction.CreateDirRight {
+                                        backend_create_dir(rb, op.rel_path)?
+                                    } else {
+                                        backend_create_dir(lb, op.rel_path)?
+                                    }
+                                    .Ok(())
+                                } catch {
+                                    e => .Err(e)
+                                }
+                                if r is .Err(e) {
+                                    Shared.with_mutex(eb, { s => if s is .None { s = .Some(e) } })
+                                    break
+                                }
+                            }
+                        })
+                    }
+                    for t in move dtasks { std.tasks.Task.join_ok(move t) }
+                }
+                if Shared.with_mutex(derr, { s => s.clone() }) is .Some(err) {
+                    fail err
+                }
+            }
+            depth += 1
+        }
+    }
+
+    // 1b. Optional rename tracking (Mirror mode): match DeleteRight + CopyToRight
+    // with identical size and content hash, rename in-place / server-side, and skip re-transfer.
+    let renamed_paths = detect_and_apply_renames(engine, left, right, plan, metrics, events, cancel)?
+
+    // 2. Partition transfers small-first, then by size.
+    let threshold = engine.scheduler.small_file_threshold_bytes
+    let transfers: Vec<PlannedOp> = []
+    for op in plan.ops {
+        if (op.action == SyncAction.CopyToRight || op.action == SyncAction.CopyToLeft) && !renamed_paths.contains(op.rel_path) {
+            transfers.push(op.clone())
+        }
+    }
+    transfers.sort_by { a, b =>
+        let a_large = a.bytes_to_transfer >= threshold
+        let b_large = b.bytes_to_transfer >= threshold
+        if a_large != b_large {
+            if a_large { std.Ordering.Greater } else { std.Ordering.Less }
+        } else {
+            a.bytes_to_transfer.cmp(b.bytes_to_transfer)
+        }
+    }
+
+    let run_stamp = compute_run_stamp()
+    let versioning_enabled = engine.config.deletion_policy == DeletionPolicy.Versioning
+    let versioning_root: str = if engine.config.versioning_folder is .Some(v) { v.clone() } else { "" }
+    let pending_count = transfers.len()
+    let jobs_q = std.VecDeque.with_capacity<PlannedOp>(transfers.len())
+    for op in move transfers {
+        jobs_q.push_back(move op)
+    }
+    let jobs = Shared.new_mutex<std.VecDeque<PlannedOp>>(move jobs_q)
+    let pending = Shared.new_mutex<u64>(pending_count)
+    let failed_paths = Shared.new_mutex<std.BTreeSet<str>>(std.BTreeSet.new())
+    let large_slots = Shared.new_mutex<u64>(0)
+    let initial_target = match engine.scheduler.policy {
+        ResourcePolicy.Fixed { workers } => clamp_workers(workers, engine.scheduler.min_workers, engine.scheduler.max_workers),
+        _ => clamp_workers(engine.scheduler.initial_workers, engine.scheduler.min_workers, engine.scheduler.max_workers),
+    }
+    let gate = AdaptiveGate.new(initial_target, engine.scheduler.max_workers, metrics.share())
+    let bw = BandwidthLimiter.new(engine.config.bwlimit_bps)
+    let cancel_ctrl = CancelFlag.new()
+    defer CancelFlag.release(move cancel_ctrl)
+    let large_cap = match engine.scheduler.policy {
+        ResourcePolicy.Fixed { workers } => if workers < 1 { 1 } else { workers },
+        _ => if engine.scheduler.max_large_file_workers < 1 { 1 } else { engine.scheduler.max_large_file_workers },
+    }
+    let shared = ExecShared {
+        jobs,
+        pending,
+        failed_paths,
+        gate,
+        metrics: metrics.share(),
+        events: events.share(),
+        cancel: cancel.share(),
+        large_slots,
+        large_cap,
+        threshold,
+        temp_dir: temp_dir.clone(),
+        versioning_enabled,
+        versioning_root: versioning_root.clone(),
+        versioning_style: engine.config.versioning_style,
+        run_stamp: run_stamp.clone(),
+        fsync_on_write: engine.config.fsync_on_write,
+        skip_symlinks: engine.config.skip_symlinks,
+        preserve_perms: engine.config.preserve_perms,
+        delta_transfer: engine.config.delta_transfer,
+        verify_checksum: engine.config.verify_checksum,
+        hash_algo: engine.config.hash_algo,
+        bw,
+    }
+    defer exec_release(move shared)
+
+    let worker_count = if engine.scheduler.max_workers < 1 { 1 } else { engine.scheduler.max_workers }
+    let n_transfers = pending_count
+    if n_transfers < worker_count {
+        worker_count = if n_transfers < 1 { 1 } else { n_transfers }
+    }
+    match engine.scheduler.policy {
+        .Fixed { workers } => {
+            if workers >= 1 && workers < worker_count {
+                worker_count = workers
+            }
+        }
+        _ => (),
+    }
+
+    if pending_count > 0 {
+        scope {
+            let ctrl_task = fork {
+                let s = exec_share(shared)
+                defer exec_release(move s)
+                let stop = cancel_ctrl.share()
+                defer CancelFlag.release(move stop)
+                run_controller(engine.scheduler, s.gate, s.metrics, s.pending, s.events, stop)
+            }
+
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..worker_count {
+                tasks.push(fork {
+                    let s = exec_share(shared)
+                    defer exec_release(move s)
+                    let lb = backend_share(left)
+                    defer backend_release(move lb)
+                    let rb = backend_share(right)
+                    defer backend_release(move rb)
+                    worker_loop(s, lb, rb)
+                })
+            }
+            for t in move tasks {
+                std.tasks.Task.join_ok(move t)
+            }
+            cancel_ctrl.cancel()
+            std.tasks.Task.join_ok(move ctrl_task)
+        }
+    }
+
+    if cancel.is_cancelled() {
+        fail FairSyncError.Cancelled
+    }
+
+    // 3. Execute file deletions in parallel (respecting versioning & use_trash),
+    // then directory deletions bottom-up by depth level.
+    let file_dels: Vec<PlannedOp> = []
+    let dir_dels: Vec<PlannedOp> = []
+    let max_del_depth: u64 = 0
+    for op in plan.ops {
+        if (op.action == SyncAction.DeleteRight || op.action == SyncAction.DeleteLeft) && !renamed_paths.contains(op.rel_path) {
+            let is_dir = if op.action == SyncAction.DeleteRight {
+                if op.right is .Some(e) { e.kind == EntryKind.Directory } else { false }
+            } else {
+                if op.left is .Some(e) { e.kind == EntryKind.Directory } else { false }
+            }
+            if is_dir {
+                let d = path_depth(op.rel_path)
+                if d > max_del_depth { max_del_depth = d }
+                dir_dels.push(op.clone())
+            } else {
+                file_dels.push(op.clone())
+            }
+        }
+    }
+    let del_workers = if engine.scheduler.max_workers < 1 { 1 } else if engine.scheduler.max_workers > 8 { 8 } else { engine.scheduler.max_workers }
+    let use_trash = engine.config.use_trash
+    if !file_dels.is_empty() {
+        let fw = if file_dels.len() < del_workers { file_dels.len() } else { del_workers }
+        let fq: std.VecDeque<PlannedOp> = std.VecDeque.with_capacity<PlannedOp>(file_dels.len())
+        for op in move file_dels { fq.push_back(move op) }
+        let q = Shared.new_mutex<std.VecDeque<PlannedOp>>(move fq)
+        defer Shared.release_mutex(move q)
+        scope {
+            let ftasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..fw {
+                ftasks.push(fork {
+                    let s = exec_share(shared)
+                    defer exec_release(move s)
+                    let lb = backend_share(left)
+                    defer backend_release(move lb)
+                    let rb = backend_share(right)
+                    defer backend_release(move rb)
+                    let qq = q.share()
+                    defer Shared.release_mutex(move qq)
+                    loop {
+                        if s.cancel.is_cancelled() { break }
+                        let next = Shared.with_mutex(qq, { d => d.pop_front() })
+                        let op = match next { .Some(v) => v, .None => break }
+                        let del_res: Result<(), FairSyncError> = try {
+                            if op.action == SyncAction.DeleteRight {
+                                if s.versioning_enabled {
+                                    let mtime_ns = if op.right is .Some(e) { e.mtime_ns } else { 0 }
+                                    archive_version(rb, op.rel_path, mtime_ns, s.versioning_root, s.versioning_style, s.run_stamp, s.cancel, s.metrics, s.fsync_on_write, s.skip_symlinks, s.preserve_perms, s.bw)?
+                                }
+                                backend_delete_file_opts(rb, op.rel_path, use_trash)?
+                            } else {
+                                if s.versioning_enabled {
+                                    let mtime_ns = if op.left is .Some(e) { e.mtime_ns } else { 0 }
+                                    archive_version(lb, op.rel_path, mtime_ns, s.versioning_root, s.versioning_style, s.run_stamp, s.cancel, s.metrics, s.fsync_on_write, s.skip_symlinks, s.preserve_perms, s.bw)?
+                                }
+                                backend_delete_file_opts(lb, op.rel_path, use_trash)?
+                            }
+                            .Ok(())
+                        } catch {
+                            e => .Err(e)
+                        }
+                        if del_res is .Err(e) {
+                            SyncMetrics.add_file_failed(s.metrics)
+                            Shared.with_mutex(s.failed_paths, { fp => fp.insert(op.rel_path.clone()) })
+                            EventBus.emit(s.events, SyncEvent.ItemError { rel_path: op.rel_path.clone(), error: std.text.show(e) })
+                        }
+                    }
+                })
+            }
+            for t in move ftasks { std.tasks.Task.join_ok(move t) }
+        }
+    }
+    if !dir_dels.is_empty() {
+        let depth = max_del_depth + 1
+        while depth > 0 {
+            depth -= 1
+            if cancel.is_cancelled() {
+                fail FairSyncError.Cancelled
+            }
+            let level: Vec<PlannedOp> = []
+            for op in dir_dels {
+                if path_depth(op.rel_path) == depth {
+                    level.push(op.clone())
+                }
+            }
+            if !level.is_empty() {
+                let lw = if level.len() < del_workers { level.len() } else { del_workers }
+                let dq: std.VecDeque<PlannedOp> = std.VecDeque.with_capacity<PlannedOp>(level.len())
+                for op in move level { dq.push_back(move op) }
+                let q = Shared.new_mutex<std.VecDeque<PlannedOp>>(move dq)
+                defer Shared.release_mutex(move q)
+                scope {
+                    let dtasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    for _ in 0..lw {
+                        dtasks.push(fork {
+                            let s = exec_share(shared)
+                            defer exec_release(move s)
+                            let lb = backend_share(left)
+                            defer backend_release(move lb)
+                            let rb = backend_share(right)
+                            defer backend_release(move rb)
+                            let qq = q.share()
+                            defer Shared.release_mutex(move qq)
+                            loop {
+                                if s.cancel.is_cancelled() { break }
+                                let next = Shared.with_mutex(qq, { d => d.pop_front() })
+                                let op = match next { .Some(v) => v, .None => break }
+                                let del_res: Result<(), FairSyncError> = try {
+                                    if op.action == SyncAction.DeleteRight {
+                                        backend_delete_dir_opts(rb, op.rel_path, use_trash)?
+                                    } else {
+                                        backend_delete_dir_opts(lb, op.rel_path, use_trash)?
+                                    }
+                                    .Ok(())
+                                } catch {
+                                    e => .Err(e)
+                                }
+                                if del_res is .Err(e) {
+                                    SyncMetrics.add_file_failed(s.metrics)
+                                    Shared.with_mutex(s.failed_paths, { fp => fp.insert(op.rel_path.clone()) })
+                                    EventBus.emit(s.events, SyncEvent.ItemError { rel_path: op.rel_path.clone(), error: std.text.show(e) })
+                                }
+                            }
+                        })
+                    }
+                    for t in move dtasks { std.tasks.Task.join_ok(move t) }
+                }
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        fail FairSyncError.Cancelled
+    }
+
+    // 4. Persist TwoWay state directly from the executed plan (zero extra scans!),
+    // skipping conflicts & failed transfers, and pruning deleted entries from SQLite.
+    if engine.config.mode == SyncMode.TwoWay && engine.state_db is .Some(db) {
+        let skip_paths: std.BTreeSet<str> = std.BTreeSet.new()
+        for op in plan.ops {
+            if op.action == SyncAction.Conflict {
+                skip_paths.insert(op.rel_path.clone())
+            }
+        }
+        Shared.with_mutex(shared.failed_paths, { fp =>
+            for p in fp.to_vec_cloned() {
+                skip_paths.insert(p.clone())
+            }
+        })
+        persist_twoway_state_from_plan(engine, db, left, right, plan, skip_paths)?
+    }
+
+    let snap = SyncMetrics.snapshot(metrics)
+    EventBus.emit(events, SyncEvent.Finished { snapshot: snap.clone() })
+    snap
+}
+
+priv fn worker_loop(shared: ExecShared, left: Backend, right: Backend) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } {
+    loop {
+        if shared.cancel.is_cancelled() {
+            break
+        }
+        let job_opt = Shared.with_mutex(shared.jobs, { q => q.pop_front() })
+        let job = match job_opt {
+            .Some(op) => op,
+            .None => break,
+        }
+        process_job(shared, left, right, job)
+    }
+}
+
+priv fn process_job(shared: ExecShared, left: Backend, right: Backend, op: PlannedOp) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } {
+    let is_large = op.bytes_to_transfer >= shared.threshold
+    let got_large = false
+    if is_large {
+        if !acquire_large_slot(shared.large_slots, shared.large_cap, shared.cancel) {
+            return ()
+        }
+        got_large = true
+    }
+    if !shared.gate.acquire(shared.cancel) {
+        if got_large {
+            release_large_slot(shared.large_slots)
+        }
+        return ()
+    }
+
+    EventBus.emit(shared.events, SyncEvent.TransferStarted { rel_path: op.rel_path.clone(), size: op.bytes_to_transfer })
+
+    if shared.versioning_enabled {
+        let target_exists = if op.action == SyncAction.CopyToRight {
+            op.right is .Some(_)
+        } else {
+            op.left is .Some(_)
+        }
+        if target_exists {
+            let mtime_ns = if op.action == SyncAction.CopyToRight {
+                if op.right is .Some(e) { e.mtime_ns } else { 0 }
+            } else {
+                if op.left is .Some(e) { e.mtime_ns } else { 0 }
+            }
+            let ver_err = ""
+            let archive_ok: bool = try {
+                if op.action == SyncAction.CopyToRight {
+                    archive_version(right, op.rel_path, mtime_ns, shared.versioning_root, shared.versioning_style, shared.run_stamp, shared.cancel, shared.metrics, shared.fsync_on_write, shared.skip_symlinks, shared.preserve_perms, shared.bw)?
+                } else {
+                    archive_version(left, op.rel_path, mtime_ns, shared.versioning_root, shared.versioning_style, shared.run_stamp, shared.cancel, shared.metrics, shared.fsync_on_write, shared.skip_symlinks, shared.preserve_perms, shared.bw)?
+                }
+                true
+            } catch {
+                e => {
+                    ver_err = std.text.show(e)
+                    false
+                }
+            }
+            if !archive_ok {
+                shared.gate.release_permit()
+                if got_large {
+                    release_large_slot(shared.large_slots)
+                }
+                SyncMetrics.add_file_failed(shared.metrics)
+                Shared.with_mutex(shared.failed_paths, { fp => fp.insert(op.rel_path.clone()) })
+                EventBus.emit(shared.events, SyncEvent.ItemError {
+                    rel_path: op.rel_path.clone(),
+                    error: "Versioning backup failed: $ver_err",
+                })
+                Shared.with_mutex(shared.pending, { p => p = std.u64.saturating_sub(p, 1) })
+                return ()
+            }
+        }
+    }
+
+    let ok = true
+    let err_msg = ""
+    try {
+        execute_transfer_with_retry(op, left, right, shared.metrics, shared.cancel, shared.temp_dir, shared.fsync_on_write, shared.skip_symlinks, shared.preserve_perms, shared.delta_transfer, shared.bw)?
+        if shared.verify_checksum {
+            verify_transferred_file(op, left, right, shared.hash_algo, shared.cancel)?
+        }
+    } catch {
+        e => {
+            ok = false
+            err_msg = std.text.show(e)
+        }
+    }
+
+    shared.gate.release_permit()
+    if got_large {
+        release_large_slot(shared.large_slots)
+    }
+
+    if ok {
+        SyncMetrics.add_file_completed(shared.metrics)
+        EventBus.emit(shared.events, SyncEvent.TransferCompleted { rel_path: op.rel_path.clone(), size: op.bytes_to_transfer })
+    } else {
+        SyncMetrics.add_file_failed(shared.metrics)
+        Shared.with_mutex(shared.failed_paths, { fp => fp.insert(op.rel_path.clone()) })
+        EventBus.emit(shared.events, SyncEvent.ItemError { rel_path: op.rel_path.clone(), error: err_msg.clone() })
+    }
+    Shared.with_mutex(shared.pending, { p => p = std.u64.saturating_sub(p, 1) })
+}
+
+priv fn acquire_large_slot(
+    slots: Shared<Mutex<u64>>,
+    cap: u64,
+    cancel: CancelFlag,
+) -> bool needs { std.sys.Clock } {
+    loop {
+        if cancel.is_cancelled() {
+            return false
+        }
+        let ok = Shared.with_mutex(slots, { n =>
+            if n < cap {
+                n += 1
+                true
+            } else {
+                false
+            }
+        })
+        if ok {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(LARGE_POLL_MS.to_i64()))
+    }
+}
+
+priv fn release_large_slot(slots: Shared<Mutex<u64>>) {
+    Shared.with_mutex(slots, { n => n = std.u64.saturating_sub(n, 1) })
+}
+
+priv fn verify_transferred_file(
+    op: PlannedOp,
+    left: Backend,
+    right: Backend,
+    algo: HashAlgo,
+    cancel: CancelFlag,
+) -> () needs { std.sys.Fs, std.sys.Clock, http.Client, CopyRangeSys } fails { FairSyncError } {
+    if op.action == SyncAction.CopyToRight {
+        let src_hash = match op.left {
+            .Some(e) => match e.hash {
+                .Some(h) => h.clone(),
+                .None => backend_compute_hash(left, op.rel_path, algo, cancel)?,
+            },
+            .None => backend_compute_hash(left, op.rel_path, algo, cancel)?,
+        }
+        let dst_hash = backend_compute_hash(right, op.rel_path, algo, cancel)?
+        if src_hash != dst_hash {
+            if backend_local_root(right) is .Some(_) {
+                try { backend_delete_file_opts(right, op.rel_path, false)? } catch { _ => () }
+            }
+            fail FairSyncError.Io {
+                message: "Post-transfer checksum mismatch for '${op.rel_path}' (src=$src_hash, dst=$dst_hash)"
+            }
+        }
+    } else if op.action == SyncAction.CopyToLeft {
+        let src_hash = match op.right {
+            .Some(e) => match e.hash {
+                .Some(h) => h.clone(),
+                .None => backend_compute_hash(right, op.rel_path, algo, cancel)?,
+            },
+            .None => backend_compute_hash(right, op.rel_path, algo, cancel)?,
+        }
+        let dst_hash = backend_compute_hash(left, op.rel_path, algo, cancel)?
+        if src_hash != dst_hash {
+            if backend_local_root(left) is .Some(_) {
+                try { backend_delete_file_opts(left, op.rel_path, false)? } catch { _ => () }
+            }
+            fail FairSyncError.Io {
+                message: "Post-transfer checksum mismatch for '${op.rel_path}' (src=$src_hash, dst=$dst_hash)"
+            }
+        }
+    }
+}
+
+priv fn execute_transfer_with_retry(
+    op: PlannedOp,
+    left: Backend,
+    right: Backend,
+    metrics: SyncMetrics,
+    cancel: CancelFlag,
+    temp_dir: str,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let attempt: u32 = 0
+    loop {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let res: Result<(), FairSyncError> = try {
+            .Ok(execute_transfer_once(op, left, right, metrics, cancel, temp_dir, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(()) => return (),
+            .Err(err) => {
+                if err is .RateLimited { .. } {
+                    SyncMetrics.add_rate_limit(metrics, 1)
+                }
+                if err.is_retryable() && attempt < MAX_RETRIES {
+                    attempt += 1
+                    let backoff_ms = if err is .RateLimited { retry_after_secs: Option.Some(secs), .. } {
+                        secs.saturating_mul(1000)
+                    } else {
+                        250u64.saturating_mul(1u64 << attempt)
+                    }
+                    sleep_cancel(backoff_ms, cancel)?
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+}
+
+priv fn sleep_cancel(ms: u64, cancel: CancelFlag) -> () needs { std.sys.Clock } fails { FairSyncError } {
+    let remaining = ms
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let step = if remaining > 50 { 50 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+}
+
+priv fn execute_transfer_once(
+    op: PlannedOp,
+    left: Backend,
+    right: Backend,
+    metrics: SyncMetrics,
+    cancel: CancelFlag,
+    temp_dir: str,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    if op.action == SyncAction.CopyToRight {
+        let mtime_ns = if op.left is .Some(e) { e.mtime_ns } else {
+            fail FairSyncError.InvalidConfig { message: "Missing left entry for transfer" }
+        }
+        do_copy_transfer(left, right, op.rel_path, mtime_ns, cancel, metrics, temp_dir, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+    } else if op.action == SyncAction.CopyToLeft {
+        let mtime_ns = if op.right is .Some(e) { e.mtime_ns } else {
+            fail FairSyncError.InvalidConfig { message: "Missing right entry for transfer" }
+        }
+        do_copy_transfer(right, left, op.rel_path, mtime_ns, cancel, metrics, temp_dir, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+    } else {
+        ()
+    }
+}
+
+priv fn do_copy_transfer(
+    src: Backend,
+    dst: Backend,
+    rel_path: str,
+    mtime_ns: i64,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    temp_dir: str,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    delta_transfer: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let src_root = backend_local_root(src)
+    let dst_root = backend_local_root(dst)
+    if src_root is .Some(sr) {
+        let sr_s = sr.clone()
+        if dst_root is .Some(dr) {
+            let _ = copy_local_to_local_full(sr_s, dr.clone(), rel_path, mtime_ns, cancel, metrics, true, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+        } else {
+            let src_abs = resolve_under(sr_s, rel_path)
+            backend_copy_from_local_full(dst, src_abs, rel_path, mtime_ns, cancel, metrics, true, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+        }
+    } else {
+        if dst_root is .Some(dr) {
+            let dst_abs = resolve_under(dr.clone(), rel_path)
+            backend_copy_to_local_full(src, rel_path, dst_abs, mtime_ns, cancel, metrics, true, fsync_on_write, skip_symlinks, preserve_perms, delta_transfer, bw)?
+        } else {
+            // Remote -> Remote: stage through a local temporary file.
+            let safe = rel_path.replace("/", "_")
+            let stage = ""
+            stage.push(temp_dir)
+            stage.push("/fairsync_stage_")
+            stage.push_u64(std.sys.Clock.now())
+            stage.push_byte('_')
+            stage.push(safe)
+            let downloaded = try { backend_copy_to_local_full(src, rel_path, stage, mtime_ns, cancel, metrics, false, false, skip_symlinks, false, false, bw)? } catch {
+                e => {
+                    remove_quiet(stage)
+                    fail e
+                }
+            }
+            let _ = downloaded
+            let uploaded = try { backend_copy_from_local_full(dst, stage, rel_path, mtime_ns, cancel, metrics, true, false, skip_symlinks, false, false, bw)? } catch {
+                e => {
+                    remove_quiet(stage)
+                    fail e
+                }
+            }
+            let _ = uploaded
+            remove_quiet(stage)
+        }
+    }
+}
+
+priv fn archive_version(
+    backend: Backend,
+    rel_path: str,
+    mtime_ns: i64,
+    versioning_root: str,
+    style: VersioningStyle,
+    run_stamp: str,
+    cancel: CancelFlag,
+    metrics: SyncMetrics,
+    fsync_on_write: bool,
+    skip_symlinks: bool,
+    preserve_perms: bool,
+    bw: BandwidthLimiter,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.Client, CopyRangeSys } fails { FairSyncError } {
+    let dest_abs = compute_version_dest(versioning_root, rel_path, style, run_stamp)
+    backend_copy_to_local_full(backend, rel_path, dest_abs, mtime_ns, cancel, metrics, false, fsync_on_write, skip_symlinks, preserve_perms, false, bw)?
+}
+
+pub fn compute_version_dest(root: str, rel_path: str, style: VersioningStyle, run_stamp: str) -> str {
+    match style {
+        VersioningStyle.Replace => resolve_under(root, rel_path),
+        VersioningStyle.TimestampFolder => {
+            let stamped = resolve_under(root, run_stamp)
+            resolve_under(stamped, rel_path)
+        }
+        VersioningStyle.TimestampFile => {
+            let parts = rel_path.split("/")
+            let out = root.clone()
+            let last_index = if parts.len() == 0 { 0 } else { parts.len() - 1 }
+            let i = 0
+            while i < last_index {
+                if !parts[i].is_empty() {
+                    out = std.path.join_in(std.path.host_flavor(), out, parts[i].clone())
+                }
+                i += 1
+            }
+            let file_name = if parts.len() > 0 { parts[last_index].clone() } else { rel_path.clone() }
+            let flavor = std.path.host_flavor()
+            let stem = file_stem(file_name)
+            let ext = try { std.path.extension_in(flavor, file_name)? } catch { std.NotFound { .. } => "" }
+            let stamped = ""
+            stamped.push(stem)
+            stamped.push(" ")
+            stamped.push(run_stamp)
+            if !ext.is_empty() {
+                stamped.push(".")
+                stamped.push(ext)
+            }
+            std.path.join_in(flavor, out, stamped)
+        }
+    }
+}
+
+priv fn file_stem(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 {
+                return name.clone()
+            }
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+pub fn compute_run_stamp() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { _ => std.time.utc(ts) }
+    std.time.format_civil(dt, "%Y-%m-%d %H%M%S")
+}
+
+/// Derives the updated TwoWay baseline directly from the executed plan without
+/// re-scanning either backend. Stores `drive_file_id` from right or left.
+priv fn persist_twoway_state_from_plan(
+    engine: SyncEngine,
+    db: StateDb,
+    left: Backend,
+    right: Backend,
+    plan: SyncPlan,
+    skip_paths: std.BTreeSet<str>,
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let existing = db.load_sync_state(engine.config.pair_id)?
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let deleted_paths: Vec<str> = []
+    let states: Vec<SyncedEntryState> = []
+
+    for op in plan.ops {
+        let path = op.rel_path.clone()
+        seen.insert(path.clone())
+        if skip_paths.contains(path) {
+            continue
+        }
+        match op.action {
+            SyncAction.DeleteRight | SyncAction.DeleteLeft => {
+                deleted_paths.push(path)
+            }
+            SyncAction.CopyToRight | SyncAction.CreateDirRight => {
+                if op.left is .Some(l) {
+                    let right_id = backend_lookup_id(right, path.clone())
+                    let drive_id: Option<str> = match right_id {
+                        .Some(id) => .Some(id),
+                        .None => match op.right {
+                            .Some(r) => match r.remote_id {
+                                .Some(id) => .Some(id.clone()),
+                                .None => l.remote_id.clone(),
+                            },
+                            .None => l.remote_id.clone(),
+                        },
+                    }
+                    states.push(SyncedEntryState {
+                        rel_path: path,
+                        left_size: .Some(l.size),
+                        left_mtime_ns: .Some(l.mtime_ns),
+                        left_hash: l.hash.clone(),
+                        right_size: .Some(l.size),
+                        right_mtime_ns: .Some(l.mtime_ns),
+                        right_hash: l.hash.clone(),
+                        drive_file_id: drive_id,
+                    })
+                }
+            }
+            SyncAction.CopyToLeft | SyncAction.CreateDirLeft => {
+                if op.right is .Some(r) {
+                    let left_id = backend_lookup_id(left, path.clone())
+                    let drive_id: Option<str> = match r.remote_id {
+                        .Some(id) => .Some(id.clone()),
+                        .None => left_id,
+                    }
+                    states.push(SyncedEntryState {
+                        rel_path: path,
+                        left_size: .Some(r.size),
+                        left_mtime_ns: .Some(r.mtime_ns),
+                        left_hash: r.hash.clone(),
+                        right_size: .Some(r.size),
+                        right_mtime_ns: .Some(r.mtime_ns),
+                        right_hash: r.hash.clone(),
+                        drive_file_id: drive_id,
+                    })
+                }
+            }
+            SyncAction.Skip => {
+                let left_size: Option<u64> = if op.left is .Some(e) { .Some(e.size) } else { .None }
+                let left_mtime: Option<i64> = if op.left is .Some(e) { .Some(e.mtime_ns) } else { .None }
+                let left_hash: Option<str> = if op.left is .Some(e) { e.hash.clone() } else { .None }
+                let right_size: Option<u64> = if op.right is .Some(e) { .Some(e.size) } else { .None }
+                let right_mtime: Option<i64> = if op.right is .Some(e) { .Some(e.mtime_ns) } else { .None }
+                let right_hash: Option<str> = if op.right is .Some(e) { e.hash.clone() } else { .None }
+                let drive_id: Option<str> = if op.right is .Some(e) && e.remote_id is .Some(id) {
+                    .Some(id.clone())
+                } else if op.left is .Some(e) {
+                    e.remote_id.clone()
+                } else {
+                    .None
+                }
+                states.push(SyncedEntryState {
+                    rel_path: path,
+                    left_size,
+                    left_mtime_ns: left_mtime,
+                    left_hash,
+                    right_size,
+                    right_mtime_ns: right_mtime,
+                    right_hash,
+                    drive_file_id: drive_id,
+                })
+            }
+            SyncAction.Conflict => (),
+        }
+    }
+
+    for key in existing.keys() {
+        if !seen.contains(key) && !skip_paths.contains(key) {
+            deleted_paths.push(key.clone())
+        }
+    }
+    db.upsert_sync_state_batch(engine.config.pair_id, states, deleted_paths)?
+}
+
+test "end_to_end_mirror_and_twoway_sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left/nested")?
+        std.sys.Fs.make_dir_all("/right")?
+        let i: u64 = 0
+        while i < 25 {
+            let body = std.bytes.Bytes.with_capacity(4096)
+            let c: u8 = 65 + (i % 26).to_u8()
+            let k: u64 = 0
+            while k < 4096 {
+                body.push_byte(c)
+                k += 1
+            }
+            let name = ""
+            name.push("/left/nested/file_$i.bin")
+            std.sys.Fs.write(name, body.into_vec())?
+            i += 1
+        }
+        std.sys.Fs.write("/right/stale.txt", std.bytes.of_str("remove me"))?
+
+        let db = StateDb.open_in_memory()?
+        let left = Backend.local(LocalBackend.new("/left", .Some(db.share())))
+        let right = Backend.local(LocalBackend.new("/right", .Some(db.share())))
+        defer backend_release(move left)
+        defer backend_release(move right)
+
+        let engine = SyncEngine.new(
+            SyncConfig { pair_id: "test_mirror", mode: SyncMode.Mirror, ..SyncConfig.default() },
+            SchedulerConfig { policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 8, initial_workers: 2, tick_interval_ns: 300_000_000, small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 4 },
+            FilterRules.default(),
+            .Some(db),
+        )
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let l2 = backend_share(left)
+        defer backend_release(move l2)
+        let r2 = backend_share(right)
+        defer backend_release(move r2)
+        let (_, _, plan) = engine.compare(l2, r2, events, cancel)?
+        assert plan.copy_to_right_count == 25
+        assert plan.delete_right_count == 1
+
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let l3 = backend_share(left)
+        defer backend_release(move l3)
+        let r3 = backend_share(right)
+        defer backend_release(move r3)
+        let snap = engine.execute(l3, r3, plan, metrics, events, cancel)?
+        assert snap.files_completed == 25
+        assert snap.files_failed == 0
+        assert snap.bytes_transferred == 25 * 4096
+        assert !std.sys.Fs.exists("/right/stale.txt")?
+        assert std.sys.Fs.exists("/right/nested/file_24.bin")?
+    }
+}
+
+test "versioning archives overwritten and deleted files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.make_dir_all("/versions")?
+        std.sys.Fs.write("/left/doc.txt", std.bytes.of_str("new"))?
+        std.sys.Fs.write("/right/doc.txt", std.bytes.of_str("old!"))?
+        std.sys.Fs.write("/right/removed.txt", std.bytes.of_str("deleted v1"))?
+        let l = Backend.local(LocalBackend.new("/left", .None))
+        let r = Backend.local(LocalBackend.new("/right", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "ver_test",
+            mode: SyncMode.Mirror,
+            compare: CompareMode.SizeOnly,
+            deletion_policy: DeletionPolicy.Versioning,
+            versioning_style: VersioningStyle.Replace,
+            versioning_folder: .Some("/versions"),
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax,
+            min_workers: 1,
+            max_workers: 4,
+            initial_workers: 2,
+            tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024,
+            max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.delete_right_count == 1
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let _ = engine.execute(l, r, plan, metrics, events, cancel)?
+        assert std.sys.Fs.read_text("/right/doc.txt")? == "new"
+        assert !std.sys.Fs.exists("/right/removed.txt")?
+        assert std.sys.Fs.read_text("/versions/doc.txt")? == "old!"
+        assert std.sys.Fs.read_text("/versions/removed.txt")? == "deleted v1"
+    }
+}
+
+test "content hash compare detects same-size differences" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.write("/left/a.txt", std.bytes.of_str("aaaa"))?
+        std.sys.Fs.write("/right/a.txt", std.bytes.of_str("bbbb"))?
+        let l = Backend.local(LocalBackend.new("/left", .None))
+        let r = Backend.local(LocalBackend.new("/right", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "hash_test",
+            mode: SyncMode.Mirror,
+            compare: CompareMode.ContentHash,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 4,
+            initial_workers: 2, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.copy_to_right_count == 1
+    }
+}
+
+test "twoway persists state and propagates deletion" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.write("/left/a.txt", std.bytes.of_str("hello"))?
+        let db = StateDb.open_in_memory()?
+        defer StateDb.close(move db)
+        let l = Backend.local(LocalBackend.new("/left", .Some(db.share())))
+        let r = Backend.local(LocalBackend.new("/right", .Some(db.share())))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "twoway_test",
+            mode: SyncMode.TwoWay,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 4,
+            initial_workers: 2, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .Some(db.share()))
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.copy_to_right_count == 1
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let _ = engine.execute(l, r, plan, metrics, events, cancel)?
+        assert std.sys.Fs.read_text("/right/a.txt")? == "hello"
+        let states = db.load_sync_state("twoway_test")?
+        let st = states.get_view_str("a.txt") ?? fail FairSyncError.InvalidConfig { message: "missing state" }
+        assert st.left_size == .Some(5) && st.right_size == .Some(5)
+
+        // Delete on right; next TwoWay compare propagates the deletion to left and prunes DB.
+        std.sys.Fs.remove("/right/a.txt")?
+        let (_, _, plan2) = engine.compare(l, r, events, cancel)?
+        assert plan2.delete_left_count == 1
+        let _ = engine.execute(l, r, plan2, metrics, events, cancel)?
+        assert !std.sys.Fs.exists("/left/a.txt")?
+        let states_after = db.load_sync_state("twoway_test")?
+        assert states_after.get_view_str("a.txt") is .None
+    }
+}
+
+test "twoway keeps baseline on conflict" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.write("/left/c.txt", std.bytes.of_str("base"))?
+        let db = StateDb.open_in_memory()?
+        defer StateDb.close(move db)
+        let l = Backend.local(LocalBackend.new("/left", .Some(db.share())))
+        let r = Backend.local(LocalBackend.new("/right", .Some(db.share())))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "twoway_conflict_test",
+            mode: SyncMode.TwoWay,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 4,
+            initial_workers: 2, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .Some(db.share()))
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+
+        let (_, _, plan1) = engine.compare(l, r, events, cancel)?
+        let _ = engine.execute(l, r, plan1, metrics, events, cancel)?
+
+        // Edit both sides differently to trigger Conflict.
+        std.sys.Fs.write("/left/c.txt", std.bytes.of_str("left edit"))?
+        std.sys.Fs.write("/right/c.txt", std.bytes.of_str("right edit!"))?
+        let (_, _, plan2) = engine.compare(l, r, events, cancel)?
+        assert plan2.conflict_count == 1
+        let _ = engine.execute(l, r, plan2, metrics, events, cancel)?
+
+        let states = db.load_sync_state("twoway_conflict_test")?
+        let st = states.get_view_str("c.txt") ?? fail FairSyncError.InvalidConfig { message: "missing state" }
+        assert st.left_size == .Some(4) && st.right_size == .Some(4)
+    }
+}
+
+test "engine cleans stale staging leftovers on destination" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right/sub")?
+        std.sys.Fs.write("/left/a.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("/right/sub/.old.txt.999.fairsync_tmp", std.bytes.of_str("partial"))?
+        std.sys.Fs.write("/right/keep.txt", std.bytes.of_str("keep"))?
+        let l = Backend.local(LocalBackend.new("/left", .None))
+        let r = Backend.local(LocalBackend.new("/right", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "cleanup_test",
+            mode: SyncMode.Copy,
+            cleanup_temp_files: true,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 2,
+            initial_workers: 2, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 1,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.copy_to_right_count == 1
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let _ = engine.execute(l, r, plan, metrics, events, cancel)?
+        assert !std.sys.Fs.exists("/right/sub/.old.txt.999.fairsync_tmp")?
+        assert std.sys.Fs.exists("/right/keep.txt")?
+        assert std.sys.Fs.read_text("/right/a.txt")? == "hello"
+    }
+}
+
+test "max_delete guard aborts before mutating destination" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/left")?
+        std.sys.Fs.make_dir_all("/right")?
+        std.sys.Fs.write("/left/new.txt", std.bytes.of_str("new"))?
+        std.sys.Fs.write("/right/old1.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("/right/old2.txt", std.bytes.of_str("2"))?
+        let l = Backend.local(LocalBackend.new("/left", .None))
+        let r = Backend.local(LocalBackend.new("/right", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "max_del_test",
+            mode: SyncMode.Mirror,
+            max_delete: .Some(1),
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 2,
+            initial_workers: 1, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 1,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.delete_right_count == 2
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let aborted = try {
+            let _ = engine.execute(l, r, plan, metrics, events, cancel)?
+            false
+        } catch {
+            FairSyncError.InvalidConfig { message } => message.contains("--max-delete")
+            _ => false
+        }
+        assert aborted
+        assert !std.sys.Fs.exists("/right/new.txt")?
+        assert std.sys.Fs.exists("/right/old1.txt")?
+        assert std.sys.Fs.exists("/right/old2.txt")?
+    }
+}
+
+test "engine rejects overlapping local roots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/root/backup")?
+        let l = Backend.local(LocalBackend.new("/root", .None))
+        let r = Backend.local(LocalBackend.new("/root/backup", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 2,
+            initial_workers: 1, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 1,
+        }
+        let engine = SyncEngine.new(SyncConfig.default(), sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let rejected = try {
+            let _ = engine.compare(l, r, events, cancel)?
+            false
+        } catch {
+            FairSyncError.InvalidConfig { message } => message.contains("overlapping")
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "track_renames moves matching file instead of recopying" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/src/newdir")?
+        std.sys.Fs.make_dir_all("/dst")?
+        let body = "identical payload for rename tracking 123456"
+        std.sys.Fs.write("/src/newdir/moved.txt", std.bytes.of_str(body))?
+        std.sys.Fs.write("/dst/old.txt", std.bytes.of_str(body))?
+        let l = Backend.local(LocalBackend.new("/src", .None))
+        let r = Backend.local(LocalBackend.new("/dst", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "rename_test",
+            mode: SyncMode.Mirror,
+            track_renames: true,
+            verify_checksum: true,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 4,
+            initial_workers: 2, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        assert plan.copy_to_right_count == 1
+        assert plan.delete_right_count == 1
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let snap = engine.execute(l, r, plan, metrics, events, cancel)?
+        assert snap.files_completed == 1
+        assert snap.files_failed == 0
+        // Zero payload bytes transferred because rename tracking moved it in-place!
+        assert snap.bytes_transferred == 0
+        assert !std.sys.Fs.exists("/dst/old.txt")?
+        assert std.sys.Fs.read_text("/dst/newdir/moved.txt")? == body
+    }
+}
+
+test "parallel nested dir creation and deletion with verify_checksum" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CopyRangeSys } {
+        std.sys.Fs.make_dir_all("/p_src/a/b/c")?
+        std.sys.Fs.make_dir_all("/p_src/x/y/z")?
+        std.sys.Fs.write("/p_src/a/b/c/f1.txt", std.bytes.of_str("one"))?
+        std.sys.Fs.write("/p_src/x/y/z/f2.txt", std.bytes.of_str("two"))?
+        std.sys.Fs.make_dir_all("/p_dst/old1/sub1/deep1")?
+        std.sys.Fs.make_dir_all("/p_dst/old2/sub2/deep2")?
+        std.sys.Fs.write("/p_dst/old1/sub1/deep1/g1.txt", std.bytes.of_str("gone1"))?
+        std.sys.Fs.write("/p_dst/old2/sub2/deep2/g2.txt", std.bytes.of_str("gone2"))?
+        let l = Backend.local(LocalBackend.new("/p_src", .None))
+        let r = Backend.local(LocalBackend.new("/p_dst", .None))
+        defer backend_release(move l)
+        defer backend_release(move r)
+        let cfg = SyncConfig {
+            pair_id: "par_dirs",
+            mode: SyncMode.Mirror,
+            verify_checksum: true,
+            hash_algo: HashAlgo.Blake3,
+            ..SyncConfig.default()
+        }
+        let sched = SchedulerConfig {
+            policy: ResourcePolicy.AutoMax, min_workers: 1, max_workers: 4,
+            initial_workers: 4, tick_interval_ns: 100_000_000,
+            small_file_threshold_bytes: 1024 * 1024, max_large_file_workers: 2,
+        }
+        let engine = SyncEngine.new(cfg, sched, FilterRules.default(), .None)
+        defer SyncEngine.release(move engine)
+        let events = EventBus.new()
+        defer EventBus.release(move events)
+        let cancel = CancelFlag.new()
+        defer CancelFlag.release(move cancel)
+        let (_, _, plan) = engine.compare(l, r, events, cancel)?
+        let metrics = SyncMetrics.new()
+        defer SyncMetrics.release(move metrics)
+        let snap = engine.execute(l, r, plan, metrics, events, cancel)?
+        assert snap.files_completed == 2 && snap.files_failed == 0
+        assert std.sys.Fs.read_text("/p_dst/a/b/c/f1.txt")? == "one"
+        assert std.sys.Fs.read_text("/p_dst/x/y/z/f2.txt")? == "two"
+        assert !std.sys.Fs.exists("/p_dst/old1")?
+        assert !std.sys.Fs.exists("/p_dst/old2")?
+    }
+}

@@ -1,0 +1,318 @@
+namespace fairsync.core
+
+/// Mutable counters protected by a shared mutex.
+@derive(Eq, Show)
+pub struct MetricsState {
+    pub bytes_transferred: u64 = 0
+    pub total_bytes_planned: u64 = 0
+    pub files_completed: u64 = 0
+    pub files_failed: u64 = 0
+    pub total_files_planned: u64 = 0
+    pub active_workers: u64 = 0
+    pub target_workers: u64 = 0
+    pub max_workers: u64 = 0
+    pub rate_limit_hits: u64 = 0
+    pub throughput_bps: u64 = 0
+    pub ops_per_sec: u64 = 0
+    pub cpu_usage_tenths: u64 = 0
+}
+
+/// Shareable real-time metrics handle.
+pub struct SyncMetrics {
+    state: Shared<Mutex<MetricsState>>
+}
+
+pub fn SyncMetrics.new() -> SyncMetrics {
+    SyncMetrics { state: Shared.new_mutex<MetricsState>(MetricsState {}) }
+}
+
+pub fn SyncMetrics.share(m: SyncMetrics) -> SyncMetrics {
+    SyncMetrics { state: m.state.share() }
+}
+
+pub fn SyncMetrics.release(move m: SyncMetrics) {
+    Shared.release_mutex(move m.state)
+}
+
+pub fn SyncMetrics.snapshot(m: SyncMetrics) -> TelemetrySnapshot {
+    Shared.with_mutex(m.state, { s =>
+        TelemetrySnapshot {
+            bytes_transferred: s.bytes_transferred,
+            total_bytes_planned: s.total_bytes_planned,
+            files_completed: s.files_completed,
+            files_failed: s.files_failed,
+            total_files_planned: s.total_files_planned,
+            active_workers: s.active_workers,
+            target_workers: s.target_workers,
+            max_workers: s.max_workers,
+            rate_limit_hits: s.rate_limit_hits,
+            throughput_bps: s.throughput_bps,
+            ops_per_sec: s.ops_per_sec,
+            cpu_usage_pct: s.cpu_usage_tenths.to_f32() / 10.0,
+        }
+    })
+}
+
+pub fn SyncMetrics.add_bytes(m: SyncMetrics, n: u64) {
+    Shared.with_mutex(m.state, { s => s.bytes_transferred += n })
+}
+
+pub fn SyncMetrics.sub_bytes(m: SyncMetrics, n: u64) {
+    Shared.with_mutex(m.state, { s => s.bytes_transferred = std.u64.saturating_sub(s.bytes_transferred, n) })
+}
+
+/// Shared token-bucket bandwidth limiter (None = unlimited).
+priv struct BucketState {
+    next_ready_ns: u64 = 0
+}
+
+pub struct BandwidthLimiter {
+    bps: Option<u64>
+    state: Shared<Mutex<BucketState>>
+}
+
+pub fn BandwidthLimiter.unlimited() -> BandwidthLimiter {
+    BandwidthLimiter { bps: .None, state: Shared.new_mutex<BucketState>(BucketState {}) }
+}
+
+pub fn BandwidthLimiter.new(bps: Option<u64>) -> BandwidthLimiter {
+    let clean: Option<u64> = match bps {
+        .Some(v) => if v == 0 { .None } else { .Some(v) },
+        .None => .None,
+    }
+    BandwidthLimiter { bps: clean, state: Shared.new_mutex<BucketState>(BucketState {}) }
+}
+
+pub fn BandwidthLimiter.share(b: BandwidthLimiter) -> BandwidthLimiter {
+    BandwidthLimiter { bps: b.bps, state: b.state.share() }
+}
+
+pub fn BandwidthLimiter.release(move b: BandwidthLimiter) {
+    Shared.release_mutex(move b.state)
+}
+
+pub fn BandwidthLimiter.is_limited(b: BandwidthLimiter) -> bool {
+    b.bps is .Some(_)
+}
+
+/// Blocks until `bytes` worth of rate quota is available or `cancel` fires.
+pub fn BandwidthLimiter.acquire(
+    b: BandwidthLimiter,
+    bytes: u64,
+    cancel: CancelFlag,
+) -> () needs { std.sys.Clock } fails { FairSyncError } {
+    let rate = match b.bps {
+        .Some(r) => r,
+        .None => return (),
+    }
+    if bytes == 0 {
+        return ()
+    }
+    let cost_ns = ((bytes.to_f64() / rate.to_f64()) * 1_000_000_000.0).to_u64()
+    let now = std.sys.Clock.now()
+    let target_ns = Shared.with_mutex(b.state, { s =>
+        let base = if s.next_ready_ns > now { s.next_ready_ns } else { now }
+        let next = base.saturating_add(cost_ns)
+        s.next_ready_ns = next
+        next
+    })
+    while target_ns > now {
+        if cancel.is_cancelled() {
+            fail FairSyncError.Cancelled
+        }
+        let rem_ns = target_ns - now
+        let step_ns = if rem_ns > 50_000_000 { 50_000_000 } else { rem_ns }
+        std.sys.Clock.sleep(std.time.nanos(step_ns))
+        now = std.sys.Clock.now()
+    }
+}
+
+pub fn SyncMetrics.add_ops(m: SyncMetrics, n: u64) {
+    Shared.with_mutex(m.state, { s => s.files_completed += n })
+}
+
+pub fn SyncMetrics.add_failed(m: SyncMetrics, n: u64) {
+    Shared.with_mutex(m.state, { s => s.files_failed += n })
+}
+
+pub fn SyncMetrics.add_rate_limit(m: SyncMetrics, n: u64) {
+    Shared.with_mutex(m.state, { s => s.rate_limit_hits += n })
+}
+
+pub fn SyncMetrics.add_file_completed(m: SyncMetrics) {
+    Shared.with_mutex(m.state, { s => s.files_completed += 1 })
+}
+
+pub fn SyncMetrics.add_file_failed(m: SyncMetrics) {
+    Shared.with_mutex(m.state, { s => s.files_failed += 1 })
+}
+
+pub fn SyncMetrics.set_planned(m: SyncMetrics, files: u64, bytes: u64) {
+    Shared.with_mutex(m.state, { s =>
+        s.total_files_planned = files
+        s.total_bytes_planned = bytes
+    })
+}
+
+pub fn SyncMetrics.set_workers_stats(m: SyncMetrics, target: u64, max: u64, active: u64) {
+    Shared.with_mutex(m.state, { s =>
+        s.target_workers = target
+        s.max_workers = max
+        s.active_workers = active
+    })
+}
+
+pub fn SyncMetrics.set_active(m: SyncMetrics, active: u64) {
+    Shared.with_mutex(m.state, { s => s.active_workers = active })
+}
+
+pub fn SyncMetrics.set_target(m: SyncMetrics, target: u64) {
+    Shared.with_mutex(m.state, { s => s.target_workers = target })
+}
+
+pub fn SyncMetrics.set_throughput(m: SyncMetrics, bps: u64, ops: u64) {
+    Shared.with_mutex(m.state, { s =>
+        s.throughput_bps = bps
+        s.ops_per_sec = ops
+    })
+}
+
+pub fn SyncMetrics.set_cpu(m: SyncMetrics, cpu_pct: f32) {
+    let tenths = (cpu_pct * 10.0).to_u64()
+    Shared.with_mutex(m.state, { s => s.cpu_usage_tenths = tenths })
+}
+
+pub fn SyncMetrics.rate_limit_hits(m: SyncMetrics) -> u64 {
+    Shared.with_mutex(m.state, { s => s.rate_limit_hits })
+}
+
+pub fn SyncMetrics.files_completed(m: SyncMetrics) -> u64 {
+    Shared.with_mutex(m.state, { s => s.files_completed })
+}
+
+pub fn SyncMetrics.bytes_transferred(m: SyncMetrics) -> u64 {
+    Shared.with_mutex(m.state, { s => s.bytes_transferred })
+}
+
+/// Point-in-time snapshot suitable for UI rendering or CLI progress bars.
+@derive(std.Json)
+pub struct TelemetrySnapshot {
+    pub bytes_transferred: u64 = 0
+    pub total_bytes_planned: u64 = 0
+    pub files_completed: u64 = 0
+    pub files_failed: u64 = 0
+    pub total_files_planned: u64 = 0
+    pub active_workers: u64 = 0
+    pub target_workers: u64 = 0
+    pub max_workers: u64 = 0
+    pub rate_limit_hits: u64 = 0
+    pub throughput_bps: u64 = 0
+    pub ops_per_sec: u64 = 0
+    pub cpu_usage_pct: f32 = 0.0
+}
+
+pub fn TelemetrySnapshot.new() -> TelemetrySnapshot {
+    TelemetrySnapshot {}
+}
+
+/// Discrete lifecycle events emitted during scan, planning, and execution.
+@derive(std.Json)
+pub enum SyncEvent {
+    ScanStarted { side: str }
+    ScanProgress { side: str, items_scanned: u64 }
+    ScanFinished { side: str, total_items: u64 }
+    PlanReady {
+        files_to_transfer: u64,
+        deletes: u64,
+        conflicts: u64,
+        total_bytes: u64,
+    }
+    TransferStarted { rel_path: str, size: u64 }
+    TransferCompleted { rel_path: str, size: u64 }
+    WorkerPoolAdjusted { previous: u64, new_target: u64, reason: str }
+    ItemError { rel_path: str, error: str }
+    Finished { snapshot: TelemetrySnapshot }
+}
+
+/// Thread-safe event bus backed by a bounded queue.
+pub struct EventBus {
+    queue: Shared<Mutex<std.VecDeque<SyncEvent>>>
+}
+
+pub fn EventBus.new() -> EventBus {
+    EventBus { queue: Shared.new_mutex<std.VecDeque<SyncEvent>>(std.VecDeque.with_capacity<SyncEvent>(64)) }
+}
+
+pub fn EventBus.share(b: EventBus) -> EventBus {
+    EventBus { queue: b.queue.share() }
+}
+
+pub fn EventBus.release(move b: EventBus) {
+    Shared.release_mutex(move b.queue)
+}
+
+pub fn EventBus.emit(b: EventBus, move ev: SyncEvent) {
+    Shared.with_mutex(b.queue, { q =>
+        if q.len() >= 4096 {
+            let _ = q.pop_front()
+        }
+        q.push_back(move ev)
+    })
+}
+
+/// Drains up to `limit` events. A zero limit drains everything available.
+pub fn EventBus.drain(b: EventBus, limit: u64) -> Vec<SyncEvent> {
+    Shared.with_mutex(b.queue, { q =>
+        let out = Vec.with_capacity(q.len())
+        let max = if limit == 0 { q.len() } else { limit }
+        let n = 0
+        while n < max && !q.is_empty() {
+            if q.pop_front() is .Some(ev) {
+                out.push(move ev)
+            }
+            n += 1
+        }
+        out
+    })
+}
+
+test "metrics roundtrip" {
+    let m = SyncMetrics.new()
+    SyncMetrics.set_planned(m, 10, 1024)
+    SyncMetrics.add_bytes(m, 512)
+    SyncMetrics.add_file_completed(m)
+    let s = SyncMetrics.snapshot(m)
+    assert s.total_files_planned == 10
+    assert s.total_bytes_planned == 1024
+    assert s.bytes_transferred == 512
+    assert s.files_completed == 1
+    SyncMetrics.release(move m)
+}
+
+test "event bus drains fifo" {
+    let b = EventBus.new()
+    EventBus.emit(b, SyncEvent.ScanStarted { side: "left" })
+    EventBus.emit(b, SyncEvent.ScanFinished { side: "left", total_items: 2 })
+    let evs = EventBus.drain(b, 0)
+    assert evs.len() == 2
+    EventBus.release(move b)
+}
+
+test "metrics sub_bytes saturates and bwlimiter handles unlimited" {
+    let m = SyncMetrics.new()
+    SyncMetrics.add_bytes(m, 100)
+    SyncMetrics.sub_bytes(m, 40)
+    assert SyncMetrics.bytes_transferred(m) == 60
+    SyncMetrics.sub_bytes(m, 200)
+    assert SyncMetrics.bytes_transferred(m) == 0
+    SyncMetrics.release(move m)
+
+    let bw = BandwidthLimiter.unlimited()
+    defer BandwidthLimiter.release(move bw)
+    let cancel = CancelFlag.new()
+    defer CancelFlag.release(move cancel)
+    provide { std.sys.Clock.Fixed } {
+        assert !bw.is_limited()
+        bw.acquire(1024 * 1024, cancel)?
+    }
+}

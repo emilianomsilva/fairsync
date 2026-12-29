@@ -1,0 +1,72 @@
+namespace fairsync.core
+
+/// Unified error type for all FairSync core operations.
+@derive(Eq, Show)
+pub enum FairSyncError {
+    Io { message: str }
+    Database { message: str }
+    Network { message: str }
+    RateLimited { retry_after_secs: Option<u64>, message: str }
+    Auth { message: str }
+    InvalidConfig { message: str }
+    Cancelled
+    RemoteApi { status: u16, message: str }
+}
+
+pub fn FairSyncError.io(move message: str) -> FairSyncError {
+    FairSyncError.Io { message }
+}
+
+pub fn FairSyncError.database(move message: str) -> FairSyncError {
+    FairSyncError.Database { message }
+}
+
+pub fn FairSyncError.network(move message: str) -> FairSyncError {
+    FairSyncError.Network { message }
+}
+
+pub fn FairSyncError.auth(move message: str) -> FairSyncError {
+    FairSyncError.Auth { message }
+}
+
+pub fn FairSyncError.invalid_config(move message: str) -> FairSyncError {
+    FairSyncError.InvalidConfig { message }
+}
+
+pub fn FairSyncError.remote(status: u16, move message: str) -> FairSyncError {
+    FairSyncError.RemoteApi { status, message }
+}
+
+/// Returns true if the error is transient and safe to retry with backoff.
+pub fn FairSyncError.is_retryable(e: FairSyncError) -> bool {
+    match e {
+        FairSyncError.RateLimited { .. } => true,
+        FairSyncError.Network { .. } => true,
+        FairSyncError.RemoteApi { status, .. } => status == 429 || (status >= 500 && status < 600),
+        FairSyncError.Io { message } => {
+            message.contains("Interrupted")
+                || message.contains("TimedOut")
+                || message.contains("WouldBlock")
+                || message.contains("interrupted")
+                || message.contains("timed out")
+                || message.contains("would block")
+        }
+        _ => false,
+    }
+}
+
+pub fn io_error(e: std.sys.IoError) -> FairSyncError {
+    FairSyncError.Io { message: std.text.show(e) }
+}
+
+pub fn malformed_error(e: std.Malformed) -> FairSyncError {
+    FairSyncError.InvalidConfig { message: std.text.show(e) }
+}
+
+pub fn db_error(e: bsqlite.Error) -> FairSyncError {
+    FairSyncError.Database { message: std.text.show(e) }
+}
+
+pub fn http_error(e: http.ClientError) -> FairSyncError {
+    FairSyncError.Network { message: std.text.show(e) }
+}

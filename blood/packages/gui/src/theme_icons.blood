@@ -1,0 +1,438 @@
+namespace fairsync.gui
+
+/// High-contrast semantic palette for both Dark and Light themes.
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub surface_alt: ui.Color
+    pub btn_bg: ui.Color
+    pub btn_border: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+
+    pub primary_bg: ui.Color
+    pub primary_fg: ui.Color
+    pub sync_bg: ui.Color
+    pub sync_fg: ui.Color
+    pub danger_bg: ui.Color
+    pub danger_fg: ui.Color
+
+    pub active_bg: ui.Color
+    pub active_border: ui.Color
+    pub active_fg: ui.Color
+
+    pub copy_right: ui.Color
+    pub copy_left: ui.Color
+    pub mkdir_right: ui.Color
+    pub mkdir_left: ui.Color
+    pub delete: ui.Color
+    pub conflict: ui.Color
+    pub unchanged: ui.Color
+
+    pub status_idle: ui.Color
+    pub status_active: ui.Color
+    pub status_ok: ui.Color
+    pub status_warn: ui.Color
+    pub status_error: ui.Color
+
+    pub plot_tp: ui.Color
+    pub plot_wk: ui.Color
+    pub plot_tg: ui.Color
+}
+
+pub fn Palette.from_dark(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: ui.Color.from_rgb(0x111318u32, 1.0)
+            surface: ui.Color.from_rgb(0x191c22u32, 1.0)
+            surface_alt: ui.Color.from_rgb(0x21252du32, 1.0)
+            btn_bg: ui.Color.from_rgb(0x252a34u32, 1.0)
+            btn_border: ui.Color.from_rgb(0x3a4150u32, 1.0)
+            border: ui.Color.from_rgb(0x2e3440u32, 1.0)
+            text: ui.Color.from_rgb(0xf2f4f8u32, 1.0)
+            muted: ui.Color.from_rgb(0xa3adbeu32, 1.0)
+
+            primary_bg: ui.Color.from_rgb(0x2663c8u32, 1.0)
+            primary_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            sync_bg: ui.Color.from_rgb(0x1e844fu32, 1.0)
+            sync_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger_bg: ui.Color.from_rgb(0xb03030u32, 1.0)
+            danger_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+
+            active_bg: ui.Color.from_rgb(0x1e3a5fu32, 1.0)
+            active_border: ui.Color.from_rgb(0x3b82f6u32, 1.0)
+            active_fg: ui.Color.from_rgb(0xdbeafeu32, 1.0)
+
+            copy_right: ui.Color.from_rgb(0x7cc4ffu32, 1.0)
+            copy_left: ui.Color.from_rgb(0x7ae29eu32, 1.0)
+            mkdir_right: ui.Color.from_rgb(0x8ec5ffu32, 1.0)
+            mkdir_left: ui.Color.from_rgb(0x8ee6a8u32, 1.0)
+            delete: ui.Color.from_rgb(0xff7d7du32, 1.0)
+            conflict: ui.Color.from_rgb(0xffcf4du32, 1.0)
+            unchanged: ui.Color.from_rgb(0x9aa3b2u32, 1.0)
+
+            status_idle: ui.Color.from_rgb(0x9aa3b2u32, 1.0)
+            status_active: ui.Color.from_rgb(0x7cc4ffu32, 1.0)
+            status_ok: ui.Color.from_rgb(0x7ae29eu32, 1.0)
+            status_warn: ui.Color.from_rgb(0xffcf4du32, 1.0)
+            status_error: ui.Color.from_rgb(0xff7d7du32, 1.0)
+
+            plot_tp: ui.Color.from_rgb(0x60a5fau32, 1.0)
+            plot_wk: ui.Color.from_rgb(0x38bdf8u32, 1.0)
+            plot_tg: ui.Color.from_rgb(0x4ade80u32, 1.0)
+        }
+    } else {
+        Palette {
+            bg: ui.Color.from_rgb(0xf2f4f8u32, 1.0)
+            surface: ui.Color.from_rgb(0xffffffu32, 1.0)
+            surface_alt: ui.Color.from_rgb(0xe8ecf2u32, 1.0)
+            btn_bg: ui.Color.from_rgb(0xedf0f5u32, 1.0)
+            btn_border: ui.Color.from_rgb(0xc2cad6u32, 1.0)
+            border: ui.Color.from_rgb(0xd4dbe6u32, 1.0)
+            text: ui.Color.from_rgb(0x18202cu32, 1.0)
+            muted: ui.Color.from_rgb(0x526071u32, 1.0)
+
+            primary_bg: ui.Color.from_rgb(0x1d4eb0u32, 1.0)
+            primary_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            sync_bg: ui.Color.from_rgb(0x167844u32, 1.0)
+            sync_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            danger_bg: ui.Color.from_rgb(0xb92a2au32, 1.0)
+            danger_fg: ui.Color.from_rgb(0xffffffu32, 1.0)
+
+            active_bg: ui.Color.from_rgb(0xdbeafeu32, 1.0)
+            active_border: ui.Color.from_rgb(0x2563ebu32, 1.0)
+            active_fg: ui.Color.from_rgb(0x1e3a8au32, 1.0)
+
+            copy_right: ui.Color.from_rgb(0x1458afu32, 1.0)
+            copy_left: ui.Color.from_rgb(0x12763eu32, 1.0)
+            mkdir_right: ui.Color.from_rgb(0x1c66bcu32, 1.0)
+            mkdir_left: ui.Color.from_rgb(0x168046u32, 1.0)
+            delete: ui.Color.from_rgb(0xb92424u32, 1.0)
+            conflict: ui.Color.from_rgb(0xaf6600u32, 1.0)
+            unchanged: ui.Color.from_rgb(0x647080u32, 1.0)
+
+            status_idle: ui.Color.from_rgb(0x5c6675u32, 1.0)
+            status_active: ui.Color.from_rgb(0x1458afu32, 1.0)
+            status_ok: ui.Color.from_rgb(0x12763eu32, 1.0)
+            status_warn: ui.Color.from_rgb(0xaf6600u32, 1.0)
+            status_error: ui.Color.from_rgb(0xb92424u32, 1.0)
+
+            plot_tp: ui.Color.from_rgb(0x1d4ed8u32, 1.0)
+            plot_wk: ui.Color.from_rgb(0x0284c7u32, 1.0)
+            plot_tg: ui.Color.from_rgb(0x15803du32, 1.0)
+        }
+    }
+}
+
+/// Crisp vector icons drawn via `ui.canvas.Ctx`.
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Compare
+    Sync
+    Stop
+    Scale
+    Filter
+    Sliders
+    Workers
+    Key
+    Settings
+    Sun
+    Moon
+    Info
+    Folder
+    FolderOpen
+    FolderPlus
+    Local
+    Drive
+    Swap
+    Plus
+    Close
+    Save
+    ArrowRight
+    ArrowLeft
+    Trash
+    Warning
+    Equal
+    Check
+    Search
+    Download
+    Logs
+    Minimize
+    Maximize
+}
+
+priv fn pt(cx: f32, cy: f32, s: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + x * s, cy + y * s)
+}
+
+priv fn box_stroke(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    st: ui.canvas.StrokeStyle,
+) {
+    let p00 = pt(cx, cy, s, x0, y0)
+    let p10 = pt(cx, cy, s, x1, y0)
+    let p11 = pt(cx, cy, s, x1, y1)
+    let p01 = pt(cx, cy, s, x0, y1)
+    c.line(p00, p10, st)
+    c.line(p10, p11, st)
+    c.line(p11, p01, st)
+    c.line(p01, p00, st)
+}
+
+pub fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, ink: ui.Color, size: f32) {
+    let cx = size * 0.5
+    let cy = size * 0.5
+    let s = size
+    let w = if size * 0.11 < 1.2 { 1.2 } else if size * 0.11 > 2.0 { 2.0 } else { size * 0.11 }
+    let st = ui.canvas.StrokeStyle { ink, width: w }
+    let tau: f32 = 6.2831853
+
+    match icon {
+        .Compare | .Search => {
+            c.arc(pt(cx, cy, s, -0.09, -0.09), s * 0.25, 0.0, tau, st)
+            c.line(pt(cx, cy, s, 0.10, 0.10), pt(cx, cy, s, 0.36, 0.36), st)
+        }
+        .Sync => {
+            c.tri_solid(pt(cx, cy, s, 0.08, -0.40), pt(cx, cy, s, -0.26, 0.05), pt(cx, cy, s, 0.06, 0.05), ink, 0u32)
+            c.tri_solid(pt(cx, cy, s, -0.06, -0.05), pt(cx, cy, s, 0.26, -0.05), pt(cx, cy, s, -0.08, 0.40), ink, 0u32)
+        }
+        .Stop => {
+            let p00 = pt(cx, cy, s, -0.26, -0.26)
+            let p10 = pt(cx, cy, s, 0.26, -0.26)
+            let p11 = pt(cx, cy, s, 0.26, 0.26)
+            let p01 = pt(cx, cy, s, -0.26, 0.26)
+            c.tri_solid(p00, p10, p11, ink, 0u32)
+            c.tri_solid(p00, p11, p01, ink, 0u32)
+        }
+        .Scale => {
+            c.line(pt(cx, cy, s, 0.0, -0.34), pt(cx, cy, s, 0.0, 0.34), st)
+            c.line(pt(cx, cy, s, -0.24, 0.34), pt(cx, cy, s, 0.24, 0.34), st)
+            c.line(pt(cx, cy, s, -0.34, -0.20), pt(cx, cy, s, 0.34, -0.20), st)
+            c.line(pt(cx, cy, s, -0.34, -0.20), pt(cx, cy, s, -0.42, 0.08), st)
+            c.line(pt(cx, cy, s, -0.34, -0.20), pt(cx, cy, s, -0.24, 0.08), st)
+            c.line(pt(cx, cy, s, -0.44, 0.08), pt(cx, cy, s, -0.22, 0.08), st)
+            c.line(pt(cx, cy, s, 0.34, -0.20), pt(cx, cy, s, 0.24, 0.08), st)
+            c.line(pt(cx, cy, s, 0.34, -0.20), pt(cx, cy, s, 0.42, 0.08), st)
+            c.line(pt(cx, cy, s, 0.22, 0.08), pt(cx, cy, s, 0.44, 0.08), st)
+        }
+        .Filter => {
+            c.line(pt(cx, cy, s, -0.36, -0.28), pt(cx, cy, s, 0.36, -0.28), st)
+            c.line(pt(cx, cy, s, -0.36, -0.28), pt(cx, cy, s, -0.08, 0.06), st)
+            c.line(pt(cx, cy, s, 0.36, -0.28), pt(cx, cy, s, 0.08, 0.06), st)
+            c.line(pt(cx, cy, s, -0.08, 0.06), pt(cx, cy, s, -0.08, 0.35), st)
+            c.line(pt(cx, cy, s, 0.08, 0.06), pt(cx, cy, s, 0.08, 0.27), st)
+            c.line(pt(cx, cy, s, -0.08, 0.35), pt(cx, cy, s, 0.08, 0.27), st)
+        }
+        .Sliders => {
+            c.line(pt(cx, cy, s, -0.36, -0.24), pt(cx, cy, s, 0.36, -0.24), st)
+            c.arc(pt(cx, cy, s, -0.14, -0.24), s * 0.08, 0.0, tau, st)
+            c.line(pt(cx, cy, s, -0.36, 0.0), pt(cx, cy, s, 0.36, 0.0), st)
+            c.arc(pt(cx, cy, s, 0.16, 0.0), s * 0.08, 0.0, tau, st)
+            c.line(pt(cx, cy, s, -0.36, 0.24), pt(cx, cy, s, 0.36, 0.24), st)
+            c.arc(pt(cx, cy, s, -0.04, 0.24), s * 0.08, 0.0, tau, st)
+        }
+        .Workers => {
+            c.line(pt(cx, cy, s, -0.38, 0.06), pt(cx, cy, s, -0.18, 0.06), st)
+            c.line(pt(cx, cy, s, -0.18, 0.06), pt(cx, cy, s, -0.06, -0.28), st)
+            c.line(pt(cx, cy, s, -0.06, -0.28), pt(cx, cy, s, 0.08, 0.28), st)
+            c.line(pt(cx, cy, s, 0.08, 0.28), pt(cx, cy, s, 0.20, 0.06), st)
+            c.line(pt(cx, cy, s, 0.20, 0.06), pt(cx, cy, s, 0.38, 0.06), st)
+        }
+        .Key => {
+            c.arc(pt(cx, cy, s, -0.18, 0.0), s * 0.18, 0.0, tau, st)
+            c.line(pt(cx, cy, s, 0.0, 0.0), pt(cx, cy, s, 0.38, 0.0), st)
+            c.line(pt(cx, cy, s, 0.24, 0.0), pt(cx, cy, s, 0.24, 0.18), st)
+            c.line(pt(cx, cy, s, 0.36, 0.0), pt(cx, cy, s, 0.36, 0.14), st)
+        }
+        .Settings => {
+            c.arc(pt(cx, cy, s, 0.0, 0.0), s * 0.20, 0.0, tau, st)
+            c.line(pt(cx, cy, s, 0.0, -0.26), pt(cx, cy, s, 0.0, -0.40), st)
+            c.line(pt(cx, cy, s, 0.0, 0.26), pt(cx, cy, s, 0.0, 0.40), st)
+            c.line(pt(cx, cy, s, -0.26, 0.0), pt(cx, cy, s, -0.40, 0.0), st)
+            c.line(pt(cx, cy, s, 0.26, 0.0), pt(cx, cy, s, 0.40, 0.0), st)
+            c.line(pt(cx, cy, s, -0.19, -0.19), pt(cx, cy, s, -0.29, -0.29), st)
+            c.line(pt(cx, cy, s, 0.19, -0.19), pt(cx, cy, s, 0.29, -0.29), st)
+            c.line(pt(cx, cy, s, -0.19, 0.19), pt(cx, cy, s, -0.29, 0.29), st)
+            c.line(pt(cx, cy, s, 0.19, 0.19), pt(cx, cy, s, 0.29, 0.29), st)
+        }
+        .Sun => {
+            c.arc(pt(cx, cy, s, 0.0, 0.0), s * 0.18, 0.0, tau, st)
+            c.line(pt(cx, cy, s, 0.0, -0.28), pt(cx, cy, s, 0.0, -0.40), st)
+            c.line(pt(cx, cy, s, 0.0, 0.28), pt(cx, cy, s, 0.0, 0.40), st)
+            c.line(pt(cx, cy, s, -0.28, 0.0), pt(cx, cy, s, -0.40, 0.0), st)
+            c.line(pt(cx, cy, s, 0.28, 0.0), pt(cx, cy, s, 0.40, 0.0), st)
+        }
+        .Moon => {
+            c.arc(pt(cx, cy, s, 0.04, 0.0), s * 0.28, 1.1, 5.2, st)
+            c.arc(pt(cx, cy, s, 0.18, -0.02), s * 0.22, 1.8, 4.5, st)
+        }
+        .Info => {
+            c.arc(pt(cx, cy, s, 0.0, 0.0), s * 0.34, 0.0, tau, st)
+            c.line(pt(cx, cy, s, 0.0, -0.04), pt(cx, cy, s, 0.0, 0.22), st)
+            c.arc(pt(cx, cy, s, 0.0, -0.17), s * 0.03, 0.0, tau, st)
+        }
+        .Folder => {
+            box_stroke(mut c, cx, cy, s, -0.38, -0.14, 0.38, 0.30, st)
+            c.line(pt(cx, cy, s, -0.38, -0.14), pt(cx, cy, s, -0.38, -0.28), st)
+            c.line(pt(cx, cy, s, -0.38, -0.28), pt(cx, cy, s, -0.06, -0.28), st)
+            c.line(pt(cx, cy, s, -0.06, -0.28), pt(cx, cy, s, 0.04, -0.14), st)
+        }
+        .FolderOpen => {
+            box_stroke(mut c, cx, cy, s, -0.38, -0.14, 0.38, 0.30, st)
+            c.line(pt(cx, cy, s, -0.38, -0.14), pt(cx, cy, s, -0.38, -0.28), st)
+            c.line(pt(cx, cy, s, -0.38, -0.28), pt(cx, cy, s, -0.06, -0.28), st)
+            c.line(pt(cx, cy, s, -0.06, -0.28), pt(cx, cy, s, 0.04, -0.14), st)
+            c.line(pt(cx, cy, s, -0.28, 0.06), pt(cx, cy, s, 0.28, 0.06), st)
+        }
+        .FolderPlus => {
+            box_stroke(mut c, cx, cy, s, -0.38, -0.14, 0.38, 0.30, st)
+            c.line(pt(cx, cy, s, -0.38, -0.14), pt(cx, cy, s, -0.38, -0.28), st)
+            c.line(pt(cx, cy, s, -0.38, -0.28), pt(cx, cy, s, -0.06, -0.28), st)
+            c.line(pt(cx, cy, s, -0.06, -0.28), pt(cx, cy, s, 0.04, -0.14), st)
+            c.line(pt(cx, cy, s, 0.0, -0.02), pt(cx, cy, s, 0.0, 0.20), st)
+            c.line(pt(cx, cy, s, -0.11, 0.09), pt(cx, cy, s, 0.11, 0.09), st)
+        }
+        .Local => {
+            box_stroke(mut c, cx, cy, s, -0.36, -0.24, 0.36, 0.26, st)
+            c.line(pt(cx, cy, s, -0.36, 0.06), pt(cx, cy, s, 0.36, 0.06), st)
+            c.arc(pt(cx, cy, s, 0.20, 0.16), s * 0.04, 0.0, tau, st)
+        }
+        .Drive => {
+            c.line(pt(cx, cy, s, -0.28, 0.22), pt(cx, cy, s, 0.28, 0.22), st)
+            c.arc(pt(cx, cy, s, -0.20, 0.08), s * 0.15, 2.0, 5.2, st)
+            c.arc(pt(cx, cy, s, 0.03, -0.04), s * 0.20, 3.1, 6.2, st)
+            c.arc(pt(cx, cy, s, 0.24, 0.09), s * 0.14, 4.5, 7.6, st)
+        }
+        .Swap => {
+            c.line(pt(cx, cy, s, -0.32, -0.14), pt(cx, cy, s, 0.30, -0.14), st)
+            c.line(pt(cx, cy, s, 0.14, -0.28), pt(cx, cy, s, 0.32, -0.14), st)
+            c.line(pt(cx, cy, s, 0.32, 0.14), pt(cx, cy, s, -0.30, 0.14), st)
+            c.line(pt(cx, cy, s, -0.14, 0.28), pt(cx, cy, s, -0.32, 0.14), st)
+        }
+        .Plus => {
+            c.line(pt(cx, cy, s, 0.0, -0.30), pt(cx, cy, s, 0.0, 0.30), st)
+            c.line(pt(cx, cy, s, -0.30, 0.0), pt(cx, cy, s, 0.30, 0.0), st)
+        }
+        .Close => {
+            c.line(pt(cx, cy, s, -0.24, -0.24), pt(cx, cy, s, 0.24, 0.24), st)
+            c.line(pt(cx, cy, s, 0.24, -0.24), pt(cx, cy, s, -0.24, 0.24), st)
+        }
+        .Save => {
+            box_stroke(mut c, cx, cy, s, -0.32, -0.32, 0.32, 0.32, st)
+            box_stroke(mut c, cx, cy, s, -0.16, -0.32, 0.16, -0.08, st)
+            box_stroke(mut c, cx, cy, s, -0.18, 0.06, 0.18, 0.32, st)
+        }
+        .ArrowRight => {
+            c.line(pt(cx, cy, s, -0.34, 0.0), pt(cx, cy, s, 0.32, 0.0), st)
+            c.line(pt(cx, cy, s, 0.08, -0.22), pt(cx, cy, s, 0.34, 0.0), st)
+            c.line(pt(cx, cy, s, 0.08, 0.22), pt(cx, cy, s, 0.34, 0.0), st)
+        }
+        .ArrowLeft => {
+            c.line(pt(cx, cy, s, 0.34, 0.0), pt(cx, cy, s, -0.32, 0.0), st)
+            c.line(pt(cx, cy, s, -0.08, -0.22), pt(cx, cy, s, -0.34, 0.0), st)
+            c.line(pt(cx, cy, s, -0.08, 0.22), pt(cx, cy, s, -0.34, 0.0), st)
+        }
+        .Trash => {
+            c.line(pt(cx, cy, s, -0.32, -0.18), pt(cx, cy, s, 0.32, -0.18), st)
+            c.line(pt(cx, cy, s, -0.12, -0.30), pt(cx, cy, s, 0.12, -0.30), st)
+            box_stroke(mut c, cx, cy, s, -0.24, -0.18, 0.24, 0.34, st)
+            c.line(pt(cx, cy, s, -0.08, -0.06), pt(cx, cy, s, -0.08, 0.22), st)
+            c.line(pt(cx, cy, s, 0.08, -0.06), pt(cx, cy, s, 0.08, 0.22), st)
+        }
+        .Warning => {
+            c.line(pt(cx, cy, s, 0.0, -0.34), pt(cx, cy, s, -0.36, 0.30), st)
+            c.line(pt(cx, cy, s, 0.0, -0.34), pt(cx, cy, s, 0.36, 0.30), st)
+            c.line(pt(cx, cy, s, -0.36, 0.30), pt(cx, cy, s, 0.36, 0.30), st)
+            c.line(pt(cx, cy, s, 0.0, -0.10), pt(cx, cy, s, 0.0, 0.10), st)
+            c.arc(pt(cx, cy, s, 0.0, 0.20), s * 0.03, 0.0, tau, st)
+        }
+        .Equal => {
+            c.line(pt(cx, cy, s, -0.26, -0.12), pt(cx, cy, s, 0.26, -0.12), st)
+            c.line(pt(cx, cy, s, -0.26, 0.12), pt(cx, cy, s, 0.26, 0.12), st)
+        }
+        .Check => {
+            c.line(pt(cx, cy, s, -0.30, 0.02), pt(cx, cy, s, -0.08, 0.26), st)
+            c.line(pt(cx, cy, s, -0.08, 0.26), pt(cx, cy, s, 0.34, -0.24), st)
+        }
+        .Download => {
+            c.line(pt(cx, cy, s, 0.0, -0.32), pt(cx, cy, s, 0.0, 0.16), st)
+            c.line(pt(cx, cy, s, -0.20, -0.04), pt(cx, cy, s, 0.0, 0.18), st)
+            c.line(pt(cx, cy, s, 0.20, -0.04), pt(cx, cy, s, 0.0, 0.18), st)
+            c.line(pt(cx, cy, s, -0.32, 0.32), pt(cx, cy, s, 0.32, 0.32), st)
+        }
+        .Logs => {
+            c.line(pt(cx, cy, s, -0.32, -0.22), pt(cx, cy, s, 0.32, -0.22), st)
+            c.line(pt(cx, cy, s, -0.32, 0.0), pt(cx, cy, s, 0.22, 0.0), st)
+            c.line(pt(cx, cy, s, -0.32, 0.22), pt(cx, cy, s, 0.32, 0.22), st)
+        }
+        .Minimize => {
+            c.line(pt(cx, cy, s, -0.30, 0.24), pt(cx, cy, s, 0.30, 0.24), st)
+        }
+        .Maximize => {
+            box_stroke(mut c, cx, cy, s, -0.28, -0.28, 0.28, 0.28, st)
+        }
+    }
+}
+
+/// Renders a clickable button with a crisp leading vector icon and explicit theme style.
+pub fn icon_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    icon: Icon,
+    label: str,
+    bg_st: ui.StyleId,
+    fg: ui.Color,
+    move msg: GuiMsg,
+) {
+    let fg_st = v.style(ui.Style { color: .Some(fg) })
+    v.row(key, ui.Box { style: bg_st, gap: 5.0, align: .Center, h: .Hug, w: .Hug }, |mut v| {
+        v.on_click(move msg)
+        v.canvas_static("ic", ui.Size { w: 14.0, h: 14.0 }, |mut c| {
+            paint_icon(mut c, icon, fg, 14.0)
+        })
+        v.label_styled(label, fg_st)
+    })
+}
+
+/// Renders a clickable square icon-only button.
+pub fn icon_only_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    icon: Icon,
+    bg_st: ui.StyleId,
+    fg: ui.Color,
+    move msg: GuiMsg,
+) {
+    v.row(key, ui.Box { style: bg_st, align: .Center, justify: .Center, h: .Fixed { pt: 24.0 }, w: .Fixed { pt: 24.0 } }, |mut v| {
+        v.on_click(move msg)
+        v.canvas_static("ic", ui.Size { w: 13.0, h: 13.0 }, |mut c| {
+            paint_icon(mut c, icon, fg, 13.0)
+        })
+    })
+}
+
+/// Renders an inline icon followed by a label (non-interactive).
+pub fn icon_label(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    icon: Icon,
+    label: str,
+    fg: ui.Color,
+) {
+    let fg_st = v.style(ui.Style { color: .Some(fg) })
+    v.row(key, ui.Box { gap: 5.0, align: .Center, h: .Hug, w: .Hug }, |mut v| {
+        v.canvas_static("ic", ui.Size { w: 14.0, h: 14.0 }, |mut c| {
+            paint_icon(mut c, icon, fg, 14.0)
+        })
+        v.label_styled(label, fg_st)
+    })
+}

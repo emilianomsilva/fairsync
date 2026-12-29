@@ -1,0 +1,533 @@
+namespace fairsync.core
+
+/// Persisted state for a single synced path, used in TwoWay mode.
+@derive(Eq, std.Json)
+pub struct SyncedEntryState {
+    pub rel_path: str
+    pub left_size: Option<u64>
+    pub left_mtime_ns: Option<i64>
+    pub left_hash: Option<str>
+    pub right_size: Option<u64>
+    pub right_mtime_ns: Option<i64>
+    pub right_hash: Option<str>
+    pub drive_file_id: Option<str>
+}
+
+/// Thread-safe SQLite state & hash cache store using WAL mode.
+pub struct StateDb {
+    conn: Shared<Mutex<bsqlite.Database>>
+    /// Directory holding the backing SQLite file (None for in-memory databases).
+    pub dir_path: Option<str>
+}
+
+pub fn StateDb.open(path: str) -> StateDb needs { std.sys.Fs } fails { FairSyncError } {
+    let parent = try { std.path.parent_in(std.path.host_flavor(), path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_error(e) }
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail db_error(e) }
+    let dir_opt: Option<str> = if parent.is_empty() { .Some(".") } else { .Some(parent.clone()) }
+    StateDb.from_db_at(move db, dir_opt)?
+}
+
+pub fn StateDb.open_in_memory() -> StateDb needs { std.sys.Fs } fails { FairSyncError } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail db_error(e) }
+    StateDb.from_db_at(move db, .None)?
+}
+
+pub fn StateDb.from_db(move db: bsqlite.Database) -> StateDb needs { std.sys.Fs } fails { FairSyncError } {
+    StateDb.from_db_at(move db, .None)?
+}
+
+priv fn StateDb.from_db_at(move db: bsqlite.Database, dir_path: Option<str>) -> StateDb needs { std.sys.Fs } fails { FairSyncError } {
+    errdefer bsqlite.Database.close(move db)
+    db_exec(mut db, "PRAGMA journal_mode = WAL")?
+    db_exec(mut db, "PRAGMA busy_timeout = 5000")?
+    db_exec(mut db, "PRAGMA synchronous = NORMAL")?
+    db_exec(mut db, "PRAGMA foreign_keys = ON")?
+    db_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS local_hash_cache (
+            root_id   TEXT NOT NULL,
+            rel_path  TEXT NOT NULL,
+            size      INTEGER NOT NULL,
+            mtime_ns  INTEGER NOT NULL,
+            sha256    TEXT,
+            blake3    TEXT,
+            PRIMARY KEY (root_id, rel_path)
+        )",
+    )?
+    db_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS sync_state (
+            pair_id        TEXT NOT NULL,
+            rel_path       TEXT NOT NULL,
+            left_size      INTEGER,
+            left_mtime_ns  INTEGER,
+            left_hash      TEXT,
+            right_size     INTEGER,
+            right_mtime_ns INTEGER,
+            right_hash     TEXT,
+            drive_file_id  TEXT,
+            PRIMARY KEY (pair_id, rel_path)
+        )",
+    )?
+    db_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS drive_tokens (
+            account_id        TEXT PRIMARY KEY,
+            start_page_token  TEXT NOT NULL
+        )",
+    )?
+    StateDb { conn: Shared.new_mutex<bsqlite.Database>(move db), dir_path: dir_path.clone() }
+}
+
+pub fn StateDb.share(db: StateDb) -> StateDb {
+    StateDb { conn: db.conn.share(), dir_path: db.dir_path.clone() }
+}
+
+pub fn StateDb.close(move db: StateDb) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move db.conn, { move raw => bsqlite.Database.close(move raw) })
+}
+
+/// Cached hash row for a single file under a root.
+pub struct CachedHashEntry {
+    pub size: u64
+    pub mtime_ns: i64
+    pub sha256: Option<str>
+    pub blake3: Option<str>
+}
+
+pub struct HashCacheUpdate {
+    pub root_id: str
+    pub rel_path: str
+    pub size: u64
+    pub mtime_ns: i64
+    pub digest: str
+}
+
+/// Bulk-loads all cached hashes for `root_id` in a single SQLite query.
+pub fn StateDb.load_hash_cache_for_root(
+    db: StateDb,
+    root_id: str,
+) -> Map<str, CachedHashEntry> needs { std.sys.Fs } fails { FairSyncError } {
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(root_id))]
+        let rs = db_query(
+            mut conn,
+            "SELECT rel_path, size, mtime_ns, sha256, blake3 FROM local_hash_cache WHERE root_id = ?1",
+            params,
+        )?
+        let n = rs.len()
+        let map: Map<str, CachedHashEntry> = Map.with_capacity(n)
+        let i: u64 = 0
+        while i < n {
+            let rel = cell_text(rs, i, 0) ?? ""
+            let sz = cell_i64_opt(rs, i, 1) ?? 0
+            let mt = cell_i64_opt(rs, i, 2) ?? 0
+            let s256 = cell_text_opt(rs, i, 3)
+            let b3 = cell_text_opt(rs, i, 4)
+            map.insert(rel, CachedHashEntry {
+                size: sz.to_u64(),
+                mtime_ns: mt,
+                sha256: s256,
+                blake3: b3,
+            })
+            i += 1
+        }
+        map
+    })
+}
+
+/// Writes a batch of hash cache updates inside a single SQLite transaction.
+pub fn StateDb.put_cached_hash_batch(
+    db: StateDb,
+    algo: HashAlgo,
+    updates: [HashCacheUpdate],
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    if updates.is_empty() {
+        return ()
+    }
+    let sql = match algo {
+        HashAlgo.Sha256 => "INSERT INTO local_hash_cache (root_id, rel_path, size, mtime_ns, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root_id, rel_path) DO UPDATE SET
+               size = excluded.size,
+               mtime_ns = excluded.mtime_ns,
+               blake3 = CASE WHEN size = excluded.size AND mtime_ns = excluded.mtime_ns THEN blake3 ELSE NULL END,
+               sha256 = excluded.sha256",
+        HashAlgo.Blake3 => "INSERT INTO local_hash_cache (root_id, rel_path, size, mtime_ns, blake3)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root_id, rel_path) DO UPDATE SET
+               size = excluded.size,
+               mtime_ns = excluded.mtime_ns,
+               sha256 = CASE WHEN size = excluded.size AND mtime_ns = excluded.mtime_ns THEN sha256 ELSE NULL END,
+               blake3 = excluded.blake3",
+        HashAlgo.Md5 => return (),
+    }
+    Shared.with_mutex(db.conn, { mut conn =>
+        try {
+            let _ = conn.exec("BEGIN")?
+            let committed = false
+            defer {
+                if !committed {
+                    rollback_quiet(mut conn)
+                }
+            }
+            for u in updates {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(u.root_id)),
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(u.rel_path)),
+                    bsqlite.OwnedVal.Int(u.size.to_i64()),
+                    bsqlite.OwnedVal.Int(u.mtime_ns),
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(u.digest)),
+                ]
+                let _ = conn.exec_params(sql, params)?
+            }
+            let _ = conn.exec("COMMIT")?
+            committed = true
+        } catch {
+            e => fail FairSyncError.Database { message: std.text.show(e) },
+        }
+    })
+}
+
+pub fn StateDb.get_cached_sha256(
+    db: StateDb,
+    root_id: str,
+    rel_path: str,
+    size: u64,
+    mtime_ns: i64,
+) -> Option<str> needs { std.sys.Fs } fails { FairSyncError } {
+    db.get_cached_hash(root_id, rel_path, size, mtime_ns, HashAlgo.Sha256)?
+}
+
+pub fn StateDb.put_cached_sha256(
+    db: StateDb,
+    root_id: str,
+    rel_path: str,
+    size: u64,
+    mtime_ns: i64,
+    sha256: str,
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    db.put_cached_hash(root_id, rel_path, size, mtime_ns, HashAlgo.Sha256, sha256)?
+}
+
+pub fn StateDb.get_cached_hash(
+    db: StateDb,
+    root_id: str,
+    rel_path: str,
+    size: u64,
+    mtime_ns: i64,
+    algo: HashAlgo,
+) -> Option<str> needs { std.sys.Fs } fails { FairSyncError } {
+    let sql = match algo {
+        HashAlgo.Sha256 => "SELECT sha256 FROM local_hash_cache WHERE root_id = ?1 AND rel_path = ?2 AND size = ?3 AND mtime_ns = ?4",
+        HashAlgo.Blake3 => "SELECT blake3 FROM local_hash_cache WHERE root_id = ?1 AND rel_path = ?2 AND size = ?3 AND mtime_ns = ?4",
+        HashAlgo.Md5 => return .None,
+    }
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(root_id)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(rel_path)),
+            bsqlite.OwnedVal.Int(size.to_i64()),
+            bsqlite.OwnedVal.Int(mtime_ns),
+        ]
+        let rs = db_query(mut conn, sql, params)?
+        if rs.is_empty() {
+            return .None
+        }
+        if rs.cell(0, 0) is .Some(v) {
+            return owned_text(v)
+        }
+        .None
+    })
+}
+
+pub fn StateDb.put_cached_hash(
+    db: StateDb,
+    root_id: str,
+    rel_path: str,
+    size: u64,
+    mtime_ns: i64,
+    algo: HashAlgo,
+    digest: str,
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    let sql = match algo {
+        HashAlgo.Sha256 => "INSERT INTO local_hash_cache (root_id, rel_path, size, mtime_ns, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root_id, rel_path) DO UPDATE SET
+               size = excluded.size,
+               mtime_ns = excluded.mtime_ns,
+               blake3 = CASE WHEN size = excluded.size AND mtime_ns = excluded.mtime_ns THEN blake3 ELSE NULL END,
+               sha256 = excluded.sha256",
+        HashAlgo.Blake3 => "INSERT INTO local_hash_cache (root_id, rel_path, size, mtime_ns, blake3)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root_id, rel_path) DO UPDATE SET
+               size = excluded.size,
+               mtime_ns = excluded.mtime_ns,
+               sha256 = CASE WHEN size = excluded.size AND mtime_ns = excluded.mtime_ns THEN sha256 ELSE NULL END,
+               blake3 = excluded.blake3",
+        HashAlgo.Md5 => return (),
+    }
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(root_id)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(rel_path)),
+            bsqlite.OwnedVal.Int(size.to_i64()),
+            bsqlite.OwnedVal.Int(mtime_ns),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(digest)),
+        ]
+        let _ = db_exec_params(mut conn, sql, params)?
+    })
+}
+
+pub fn StateDb.load_sync_state(db: StateDb, pair_id: str) -> Map<str, SyncedEntryState> needs { std.sys.Fs } fails { FairSyncError } {
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(pair_id))]
+        let rs = db_query(
+            mut conn,
+            "SELECT rel_path, left_size, left_mtime_ns, left_hash,
+                    right_size, right_mtime_ns, right_hash, drive_file_id
+             FROM sync_state WHERE pair_id = ?1",
+            params,
+        )?
+        let map: Map<str, SyncedEntryState> = Map.new()
+        let n = rs.len()
+        let i = 0
+        while i < n {
+            let rel = cell_text(rs, i, 0) ?? ""
+            let left_size = cell_i64_opt(rs, i, 1)
+            let left_mtime = cell_i64_opt(rs, i, 2)
+            let left_hash = cell_text_opt(rs, i, 3)
+            let right_size = cell_i64_opt(rs, i, 4)
+            let right_mtime = cell_i64_opt(rs, i, 5)
+            let right_hash = cell_text_opt(rs, i, 6)
+            let drive_id = cell_text_opt(rs, i, 7)
+            let entry = SyncedEntryState {
+                rel_path: rel.clone(),
+                left_size: match left_size { .Some(v) => .Some(v.to_u64()), .None => .None },
+                left_mtime_ns: left_mtime,
+                left_hash,
+                right_size: match right_size { .Some(v) => .Some(v.to_u64()), .None => .None },
+                right_mtime_ns: right_mtime,
+                right_hash,
+                drive_file_id: drive_id,
+            }
+            map.insert(rel, entry)
+            i += 1
+        }
+        map
+    })
+}
+
+pub fn StateDb.upsert_sync_state_batch(
+    db: StateDb,
+    pair_id: str,
+    entries: [SyncedEntryState],
+    deleted_paths: [str],
+) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    Shared.with_mutex(db.conn, { mut conn =>
+        try {
+            let _ = conn.exec("BEGIN")?
+            let committed = false
+            defer {
+                if !committed {
+                    rollback_quiet(mut conn)
+                }
+            }
+            for e in entries {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(pair_id)),
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(e.rel_path)),
+                    opt_i64_val(e.left_size),
+                    opt_i64_param(e.left_mtime_ns),
+                    opt_text_val(e.left_hash),
+                    opt_i64_val(e.right_size),
+                    opt_i64_param(e.right_mtime_ns),
+                    opt_text_val(e.right_hash),
+                    opt_text_val(e.drive_file_id),
+                ]
+                let _ = conn.exec_params(
+                    "INSERT INTO sync_state (
+                        pair_id, rel_path, left_size, left_mtime_ns, left_hash,
+                        right_size, right_mtime_ns, right_hash, drive_file_id
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(pair_id, rel_path) DO UPDATE SET
+                        left_size = excluded.left_size,
+                        left_mtime_ns = excluded.left_mtime_ns,
+                        left_hash = excluded.left_hash,
+                        right_size = excluded.right_size,
+                        right_mtime_ns = excluded.right_mtime_ns,
+                        right_hash = excluded.right_hash,
+                        drive_file_id = excluded.drive_file_id",
+                    params,
+                )?
+            }
+            for path in deleted_paths {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(pair_id)),
+                    bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
+                ]
+                let _ = conn.exec_params(
+                    "DELETE FROM sync_state WHERE pair_id = ?1 AND rel_path = ?2",
+                    params,
+                )?
+            }
+            let _ = conn.exec("COMMIT")?
+            committed = true
+        } catch {
+            e => fail FairSyncError.Database { message: std.text.show(e) },
+        }
+    })
+}
+
+pub fn StateDb.get_drive_token(db: StateDb, account_id: str) -> Option<str> needs { std.sys.Fs } fails { FairSyncError } {
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(account_id))]
+        let rs = db_query(
+            mut conn,
+            "SELECT start_page_token FROM drive_tokens WHERE account_id = ?1",
+            params,
+        )?
+        if rs.is_empty() { return .None }
+        if rs.cell(0, 0) is .Some(v) { return owned_text(v) }
+        .None
+    })
+}
+
+pub fn StateDb.set_drive_token(db: StateDb, account_id: str, token: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    Shared.with_mutex(db.conn, { mut conn =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(account_id)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(token)),
+        ]
+        let _ = db_exec_params(
+            mut conn,
+            "INSERT INTO drive_tokens (account_id, start_page_token)
+             VALUES (?1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET start_page_token = excluded.start_page_token",
+            params,
+        )?
+    })
+}
+
+priv fn db_query(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { FairSyncError } {
+    try { db.query_params(sql, params)? } catch { e => fail db_error(e) }
+}
+
+priv fn db_exec(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { FairSyncError } {
+    try { let _ = db.exec(sql)? } catch { e => fail db_error(e) }
+}
+
+priv fn db_exec_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { FairSyncError } {
+    try { db.exec_params(sql, params)? } catch { e => fail db_error(e) }
+}
+
+priv fn cell_i64_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    if rs.cell(row, col) is .Some(v) {
+        match v {
+            bsqlite.OwnedVal.Int(x) => .Some(x)
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cell_text_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rs.cell(row, col) is .Some(v) {
+        return owned_text(v)
+    }
+    .None
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    cell_text_opt(rs, row, col)
+}
+
+priv fn owned_text(v: view bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        bsqlite.OwnedVal.Text(bytes) => {
+            try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn rollback_quiet(mut conn: bsqlite.Database) needs { std.sys.Fs } {
+    try { let _ = conn.exec("ROLLBACK")? } catch { _ => () }
+}
+
+priv fn opt_i64_val(v: Option<u64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Int(x.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_i64_param(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Int(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_text_val(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Text(std.bytes.of_str(x)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+test "hash_cache_and_sync_state_roundtrip" {
+    provide { std.sys.MemFs } {
+    let db = StateDb.open_in_memory()?
+    defer db.close()
+    assert db.get_cached_sha256("r1", "a.txt", 10, 100)? == .None
+    db.put_cached_sha256("r1", "a.txt", 10, 100, "deadbeef")?
+    let got = db.get_cached_sha256("r1", "a.txt", 10, 100)?
+    assert got == .Some("deadbeef")
+    assert db.get_cached_sha256("r1", "a.txt", 11, 100)? == .None
+    db.put_cached_hash("r1", "a.txt", 10, 100, HashAlgo.Blake3, "cafebabe")?
+    assert db.get_cached_hash("r1", "a.txt", 10, 100, HashAlgo.Sha256)? == .Some("deadbeef")
+    assert db.get_cached_hash("r1", "a.txt", 10, 100, HashAlgo.Blake3)? == .Some("cafebabe")
+    // Changing size/mtime invalidates both cached algorithms.
+    db.put_cached_hash("r1", "a.txt", 12, 101, HashAlgo.Blake3, "newb3")?
+    assert db.get_cached_hash("r1", "a.txt", 12, 101, HashAlgo.Sha256)? == .None
+    assert db.get_cached_hash("r1", "a.txt", 12, 101, HashAlgo.Blake3)? == .Some("newb3")
+    let bulk = db.load_hash_cache_for_root("r1")?
+    assert bulk.lookup_str("a.txt") is .Some(c) && c.blake3 == .Some("newb3")
+    db.put_cached_hash_batch(HashAlgo.Sha256, [
+        HashCacheUpdate { root_id: "r1", rel_path: "b1.txt", size: 5, mtime_ns: 10, digest: "h1" },
+        HashCacheUpdate { root_id: "r1", rel_path: "b2.txt", size: 7, mtime_ns: 20, digest: "h2" },
+    ])?
+    assert db.get_cached_hash("r1", "b1.txt", 5, 10, HashAlgo.Sha256)? == .Some("h1")
+    assert db.get_cached_hash("r1", "b2.txt", 7, 20, HashAlgo.Sha256)? == .Some("h2")
+
+    let st = SyncedEntryState {
+        rel_path: "doc.pdf",
+        left_size: .Some(42),
+        left_mtime_ns: .Some(12345),
+        left_hash: .Some("abc"),
+        right_size: .Some(42),
+        right_mtime_ns: .Some(12345),
+        right_hash: .Some("abc"),
+        drive_file_id: .Some("drv_1"),
+    }
+    db.upsert_sync_state_batch("pair1", [st], [])?
+    let state = db.load_sync_state("pair1")?
+    let doc = state.get_view_str("doc.pdf") ?? fail FairSyncError.InvalidConfig { message: "missing" }
+    assert doc.drive_file_id == .Some("drv_1")
+    db.set_drive_token("acct", "tok")?
+    assert db.get_drive_token("acct")? == .Some("tok")
+    }
+}
